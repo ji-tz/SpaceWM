@@ -151,8 +151,16 @@ class TestWindowTracker : public QObject {
         tracker.handle(EVENT_SYSTEM_FOREGROUND, hwnd, OBJID_WINDOW);
         QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
 
-        QCOMPARE(fg.count(), 1);
-        QCOMPARE(fg.first().at(0).toULongLong(), quint64(reinterpret_cast<quintptr>(hwnd)));
+        // The WinEvent hook is global: WINEVENT_SKIPOWNPROCESS only drops our own
+        // process, so another process's EVENT_SYSTEM_FOREGROUND can land in the spy
+        // while this test runs. Assert on the target window only.
+        const quint64 target = quint64(reinterpret_cast<quintptr>(hwnd));
+        int targetEvents = 0;
+        for (const auto& args : fg) {
+            if (args.at(0).toULongLong() == target)
+                ++targetEvents;
+        }
+        QCOMPARE(targetEvents, 1);
 
         ::DestroyWindow(hwnd);
     }
