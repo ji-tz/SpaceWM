@@ -1,5 +1,6 @@
 #include <QtTest>
 #include "core/capture/ThumbnailCapture.h"
+#include "core/log/Log.h"
 #include "core/space/SpaceManager.h"
 #include "core/window/CloakController.h"
 #include "core/window/WindowTracker.h"
@@ -105,6 +106,22 @@ QRect taskbarButton(const QString &title, const QString &appId)
     }
     return {};
 }
+MonitorSpaces *taskbarMonitor(SpaceManager &sm)
+{
+    // Windows hosts the taskbar on a single display. A window placed on any
+    // other display cannot be foregrounded by clicking its taskbar button, so
+    // the native click regression has to run on the display that owns it.
+    if (HWND tray = ::FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        RECT bounds{};
+        if (::GetWindowRect(tray, &bounds)) {
+            const QPoint center{(bounds.left + bounds.right) / 2,
+                                (bounds.top + bounds.bottom) / 2};
+            if (auto *mon = sm.monitorAt(center))
+                return mon;
+        }
+    }
+    return sm.primaryMonitor();
+}
 } // namespace
 
 class TestTaskbarSwitch : public QObject {
@@ -120,6 +137,7 @@ class TestTaskbarSwitch : public QObject {
             ::CloseHandle(event);
             QSKIP("quit the live SpaceWM instance before native taskbar testing");
         }
+        spacelog::init();
         const QString title =
             QStringLiteral("SpaceWM-taskbar-QA-") + QUuid::createUuid().toString(QUuid::Id128);
         QProcess child;
@@ -137,7 +155,8 @@ class TestTaskbarSwitch : public QObject {
         };
         QTRY_VERIFY_WITH_TIMEOUT(findTarget(), 5000);
         SpaceManager sm;
-        auto *mon = sm.primaryMonitor();
+        auto *mon = taskbarMonitor(sm);
+        QVERIFY(mon);
         QWidget peer;
         peer.setWindowTitle(QStringLiteral("SpaceWM taskbar regression source"));
         peer.setGeometry(mon->geometry.adjusted(60, 60, -60, -60));
@@ -168,9 +187,18 @@ class TestTaskbarSwitch : public QObject {
             coveredBeforeForeground = animation.hasTaskbarCover(mon->hmon);
             sm.onWindowForeground(target);
         });
-        QRect button;
         const QString appId =
             QStringLiteral("SpaceWM.TaskbarRegression.%1").arg(child.processId());
+        // Wait for Shell to register the new app before hiding it. Otherwise
+        // GetViewForHwnd can fail during startup and a DWM fallback removes
+        // precisely the taskbar button this regression needs to click.
+        QVERIFY(sm.assignWindow(target, mon->hmon, 1));
+        QCOMPARE(cloak::backendOf(target), cloak::Backend::ImmersiveView);
+        ::SetForegroundWindow(reinterpret_cast<HWND>(peer.winId()));
+        // Cloaking re-lays out the taskbar, so the button rectangle has to be
+        // read after the cloak: a rectangle captured beforehand can land on the
+        // gap the shell leaves once the entry moves.
+        QRect button;
         QElapsedTimer search;
         search.start();
         do {
@@ -184,27 +212,39 @@ class TestTaskbarSwitch : public QObject {
                 QTest::qWait(100);
         } while (button.isEmpty() && search.elapsed() < 10000);
         QVERIFY2(!button.isEmpty(), "test helper's taskbar button was not found");
-        // Wait for Shell to register the new app before hiding it. Otherwise
-        // GetViewForHwnd can fail during startup and a DWM fallback removes
-        // precisely the taskbar button this regression needs to click.
-        QVERIFY(sm.assignWindow(target, mon->hmon, 1));
-        QCOMPARE(cloak::backendOf(target), cloak::Backend::ImmersiveView);
-        ::SetForegroundWindow(reinterpret_cast<HWND>(peer.winId()));
         const QPoint click = button.center();
         QVERIFY(::SetCursorPos(click.x(), click.y()));
         wchar_t rootClass[128]{};
         ::GetClassNameW(::GetAncestor(::WindowFromPoint({click.x(), click.y()}), GA_ROOT),
                         rootClass, 128);
         qInfo() << "native taskbar click" << button << QString::fromWCharArray(rootClass);
-        auto sendClick = std::async(std::launch::async, []() {
-            INPUT mouse[2]{};
-            mouse[0].type = mouse[1].type = INPUT_MOUSE;
-            mouse[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-            mouse[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-            return ::SendInput(2, mouse, sizeof(INPUT));
+        auto sendClick = std::async(std::launch::async, [click]() {
+            // SetCursorPos alone does not guarantee the shell has processed the
+            // pointer move before the button press lands, so the click is injected
+            // as an ordered move → press → release sequence. A real click keeps
+            // the button held for tens of milliseconds; a 0 ms press/release is
+            // not recognised as a taskbar button click by the shell.
+            UINT sent = 0;
+            INPUT move{};
+            move.type = INPUT_MOUSE;
+            move.mi.dx = click.x() * 65535 / (::GetSystemMetrics(SM_CXSCREEN) - 1);
+            move.mi.dy = click.y() * 65535 / (::GetSystemMetrics(SM_CYSCREEN) - 1);
+            move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+            sent += ::SendInput(1, &move, sizeof(INPUT));
+            ::Sleep(250);
+            INPUT press{};
+            press.type = INPUT_MOUSE;
+            press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            sent += ::SendInput(1, &press, sizeof(INPUT));
+            ::Sleep(250);
+            INPUT release{};
+            release.type = INPUT_MOUSE;
+            release.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            sent += ::SendInput(1, &release, sizeof(INPUT));
+            return sent;
         });
         QTRY_VERIFY(sendClick.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready);
-        QCOMPARE(sendClick.get(), UINT(2));
+        QCOMPARE(sendClick.get(), UINT(3));
         QTRY_COMPARE_WITH_TIMEOUT(sm.currentSpaceIndex(mon->hmon), 1, 5000);
         QVERIFY(coveredBeforeForeground);
         QCOMPARE(sm.spaceOfWindow(target), 1);
