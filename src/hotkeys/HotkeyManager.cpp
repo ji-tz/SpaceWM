@@ -48,8 +48,10 @@ int actionToId(int action)
 int idToAction(int id)
 {
     switch (id) {
+    case kIdPrev + 100:
     case kIdPrev:
         return HotkeyManager::SwitchPrevSpace;
+    case kIdNext + 100:
     case kIdNext:
         return HotkeyManager::SwitchNextSpace;
     case kIdOverview:
@@ -68,7 +70,45 @@ int idToAction(int id)
 }
 
 HHOOK g_llHookHandle = nullptr;
+HHOOK g_mouseHookHandle = nullptr;
+std::atomic<HWND> g_taskbarBridge{nullptr};
+std::atomic<bool> g_taskbarGuardEnabled{false};
 HotkeyManager *g_manager = nullptr;
+
+LRESULT CALLBACK taskbarBridgeProc(HWND hwnd, UINT message, WPARAM deadline, LPARAM param)
+{
+    if (message == HotkeyManager::TaskbarPressMessage) {
+        if (g_manager)
+            g_manager->notifyTaskbarPress(ULONGLONG(deadline));
+        return 0;
+    }
+    return ::DefWindowProcW(hwnd, message, deadline, param);
+}
+
+LRESULT CALLBACK llTaskbarMouseProc(int code, WPARAM message, LPARAM data)
+{
+    if (code == HC_ACTION && g_taskbarGuardEnabled.load() &&
+        (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP)) {
+        const auto *mouse = reinterpret_cast<const MSLLHOOKSTRUCT *>(data);
+        const HWND root = ::GetAncestor(::WindowFromPoint(mouse->pt), GA_ROOT);
+        wchar_t className[64]{};
+        ::GetClassNameW(root, className, 64);
+        if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+            wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) {
+            if (HWND bridge = g_taskbarBridge.load()) {
+                // Complete the GUI cover BEFORE handing the original click to
+                // Explorer. A bounded wait keeps both LL hooks responsive.
+                DWORD_PTR result = 0;
+                constexpr UINT budgetMs = 150;
+                ::SendMessageTimeoutW(bridge, HotkeyManager::TaskbarPressMessage,
+                                      WPARAM(::GetTickCount64() + budgetMs), 0,
+                                      SMTO_ABORTIFHUNG | SMTO_BLOCK, budgetMs, &result);
+            }
+        }
+    }
+    // Always pass through the real click, including on timeout/failure.
+    return ::CallNextHookEx(g_mouseHookHandle, code, message, data);
+}
 
 // --- hook-thread shared state (ctor installs the hook on its own thread) ---
 std::atomic<bool> g_hookReady{false};
@@ -227,6 +267,7 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 
             if (isModVk(vk)) {
                 if (vk == VK_LWIN || vk == VK_RWIN) {
+                    const bool wasHeld = g_winLPhys || g_winRPhys;
                     // Idempotent per-key state: down sets, up clears (an
                     // unmatched up still clears — self-heals a stuck flag).
                     if (isDown)
@@ -235,6 +276,13 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
                         (vk == VK_LWIN ? g_winLPhys : g_winRPhys) = false;
                     if (isDown)
                         g_pendingWinVk = vk;
+                    const bool held = g_winLPhys || g_winRPhys;
+                    if (held != wasHeld) {
+                        QMetaObject::invokeMethod(g_manager, [held]() {
+                            if (g_manager)
+                                emit g_manager->winHoldChanged(held);
+                        }, Qt::QueuedConnection);
+                    }
                 } else if (isDown || isUp) {
                     trackModifier(vk, isDown);
                 }
@@ -312,8 +360,17 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
                     continue;
                 // One physical press → one action: ignore auto-repeat downs
                 // (still swallowed so apps never see the repeat either).
-                if (isDown && HotkeyManager::keyDownEmits(vk))
-                    emitAction(b.action);
+                if (isDown && HotkeyManager::keyDownEmits(vk)) {
+                    if (b.action == HotkeyManager::ToggleOverview && b.vk == VK_TAB &&
+                        b.modifiers == MOD_WIN) {
+                        QMetaObject::invokeMethod(g_manager, [] {
+                            if (g_manager)
+                                emit g_manager->tabPressed();
+                        }, Qt::QueuedConnection);
+                    } else {
+                        emitAction(b.action);
+                    }
+                }
                 // Swallow down AND up so Windows virtual-desktop / Task View
                 // never sees Win+Tab or Ctrl+Win+←/→.
                 if ((b.modifiers & MOD_WIN) != 0)
@@ -366,6 +423,14 @@ HotkeyManager::HotkeyManager(QObject *parent)
     if (qApp)
         qApp->installNativeEventFilter(this);
     g_manager = this;
+    WNDCLASSW bridgeClass{};
+    bridgeClass.lpfnWndProc = taskbarBridgeProc;
+    bridgeClass.hInstance = ::GetModuleHandleW(nullptr);
+    bridgeClass.lpszClassName = L"SpaceWMTaskbarInputBridge";
+    ::RegisterClassW(&bridgeClass);
+    m_taskbarBridge = ::CreateWindowExW(0, bridgeClass.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                        HWND_MESSAGE, nullptr, bridgeClass.hInstance, nullptr);
+    g_taskbarBridge.store(m_taskbarBridge);
 
     // Install the LL hook ON ITS OWN THREAD: Windows silently removes hooks
     // whose installer thread stops answering within LowLevelHooksTimeout,
@@ -378,6 +443,10 @@ HotkeyManager::HotkeyManager(QObject *parent)
     QObject::connect(m_hookThread, &QThread::started, []() {
         g_llHookHandle =
             SetWindowsHookExW(WH_KEYBOARD_LL, llKeyboardProc, GetModuleHandleW(nullptr), 0);
+        g_mouseHookHandle =
+            SetWindowsHookExW(WH_MOUSE_LL, llTaskbarMouseProc, GetModuleHandleW(nullptr), 0);
+        spacelog::info(g_mouseHookHandle ? QStringLiteral("LL taskbar mouse hook installed")
+                                         : QStringLiteral("LL taskbar mouse hook FAILED"));
         spacelog::info(g_llHookHandle
                            ? QStringLiteral("LL keyboard hook installed (hook thread)")
                            : QStringLiteral("LL keyboard hook FAILED — RegisterHotKey fallback"));
@@ -390,6 +459,8 @@ HotkeyManager::HotkeyManager(QObject *parent)
 
 HotkeyManager::~HotkeyManager()
 {
+    g_taskbarGuardEnabled.store(false);
+    g_taskbarBridge.store(nullptr);
     unregisterAll();
     // Stop new callbacks, join the hook thread, THEN free shared state —
     // an in-flight callback runs on the hook thread and must not observe a
@@ -397,6 +468,10 @@ HotkeyManager::~HotkeyManager()
     if (g_llHookHandle) {
         UnhookWindowsHookEx(g_llHookHandle);
         g_llHookHandle = nullptr;
+    }
+    if (g_mouseHookHandle) {
+        UnhookWindowsHookEx(g_mouseHookHandle);
+        g_mouseHookHandle = nullptr;
     }
     if (m_hookThread) {
         m_hookThread->quit();
@@ -414,6 +489,19 @@ HotkeyManager::~HotkeyManager()
     }
     if (qApp)
         qApp->removeNativeEventFilter(this);
+    if (m_taskbarBridge)
+        ::DestroyWindow(m_taskbarBridge);
+}
+
+void HotkeyManager::setTaskbarGuardEnabled(bool enabled)
+{
+    g_taskbarGuardEnabled.store(enabled);
+}
+
+void HotkeyManager::notifyTaskbarPress(ULONGLONG deadline)
+{
+    if (g_taskbarGuardEnabled.load() && ::GetTickCount64() < deadline)
+        emit taskbarPressed();
 }
 
 QString HotkeyManager::defaultSequence(int action)
@@ -684,7 +772,11 @@ bool HotkeyManager::armFromBindings()
     const bool llOk = g_llHookHandle != nullptr;
     if (!llOk) {
         for (const auto &b : m_bindings) {
-            const int id = actionToId(b.action);
+            const int baseId = actionToId(b.action);
+            const int id = baseId + (((b.modifiers & MOD_WIN) &&
+                                      (b.action == SwitchPrevSpace || b.action == SwitchNextSpace))
+                                         ? 100
+                                         : 0);
             if (!id)
                 continue;
             if (::RegisterHotKey(nullptr, id, b.modifiers | MOD_NOREPEAT, b.vk)) {
@@ -710,6 +802,16 @@ bool HotkeyManager::registerDefaults()
             if (sequenceToBinding(a, defaultSequence(a), &b))
                 m_bindings.push_back(b);
         }
+    }
+    // Direct space navigation always occupies Ctrl+Win arrows, alongside the
+    // configured shortcuts. Remove collisions so a chord has exactly one action.
+    for (int action : {SwitchPrevSpace, SwitchNextSpace}) {
+        Binding navigation;
+        sequenceToBinding(action, systemSequence(action), &navigation);
+        m_bindings.removeIf([&](const Binding &b) {
+            return b.vk == navigation.vk && b.modifiers == navigation.modifiers;
+        });
+        m_bindings.push_back(navigation);
     }
     return armFromBindings();
 }

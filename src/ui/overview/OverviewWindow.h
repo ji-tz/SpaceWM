@@ -10,6 +10,7 @@ class QHBoxLayout;
 class QVBoxLayout;
 class QLabel;
 class QPropertyAnimation;
+class QVariantAnimation;
 class SpaceCardWidget;
 class WindowPreviewWidget;
 class AddSpaceButton;
@@ -22,27 +23,25 @@ class QTimer;
 //   bottom — window previews on this monitor (drag onto a space)
 class OverviewWindow : public QWidget {
     Q_OBJECT
+    Q_PROPERTY(qreal enterProgress READ enterProgress WRITE setEnterProgress)
   public:
     explicit OverviewWindow(SpaceManager *manager, QWidget *parent = nullptr);
 
     void assignMonitor(HMONITOR hmon) { m_hmon = hmon; }
     void openOnMonitor(HMONITOR hmon, bool takeFocus = true);
 
-    // Host open sequence:
-    //   1) beginPanelOpen — show the dark mask (no capture yet)
-    //   2) SpaceManager warm + buildAll (uncloak/capture behind the mask)
-    //   3) phased populate, applied to ALL panels lockstep by the host so one
-    //      monitor's heavy work never delays the other's reveal:
-    //        populateCards → populateTiles → startPanelEnterAnimation
-    //      (single-panel path: populateOpenContent() runs the three phases).
-    void beginPanelOpen(HMONITOR hmon, bool takeFocus = true);
+    // Capture all entry backdrops before showing any host panels. Each panel
+    // holds its frozen desktop until its current-space content is ready.
+    void beginPanelOpen(HMONITOR hmon, bool takeFocus = true, const QImage &backdrop = QImage(),
+                        const QImage &wallpaper = QImage());
     void populateCards();
     void populateTiles();
     void startPanelEnterAnimation();
+    void preparePanelEnterAnimation();
     void populateOpenContent();
 
     void closeOverview(bool commit);
-    void prepareClose();
+    void prepareClose(bool animateWindows = false);
     void startExit();
     void forceHide();
     void closeQuietly();
@@ -57,6 +56,17 @@ class OverviewWindow : public QWidget {
     int selectedIndex() const { return m_selected; }
     int cardCount() const { return m_cards.size(); }
     int windowPreviewCount() const { return m_windowPreviews.size(); }
+    bool isSpaceStripExpanded() const { return m_spaceStripExpanded; }
+    qreal enterProgress() const { return m_enterProgress; }
+    void setEnterProgress(qreal progress)
+    {
+        m_enterProgress = progress;
+        update();
+    }
+    QRectF entryWindowRect(int index) const;
+    QRectF entryStripRect() const;
+    int entryWindowCount() const { return m_entryWindows.size(); }
+    bool isContentReady() const { return m_contentReady; }
     // Image box / hwnd of the i-th bottom tile (tests: never exceed real size).
     QSize windowPreviewBoxSize(int i) const;
     HWND windowPreviewHandle(int i) const;
@@ -86,15 +96,20 @@ class OverviewWindow : public QWidget {
     void spacePreviewed(int spaceIndex);
     // Clicked a bottom tile: will switch to that window's space and focus it.
     void windowActivated(quint64 hwnd);
+    void spacePreparationRequested(int spaceIndex);
 
   protected:
     void keyPressEvent(QKeyEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void leaveEvent(QEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
 
   private:
     void rebuildCards();
+    void setSpaceStripExpanded(bool expanded);
+    void updateSpaceStripHeight();
+    bool isSpaceStripWidget(QObject *object) const;
     void rebuildWindowPreviews();
     void refreshCardBadges();
     void refreshCardScreenshot(int index);
@@ -125,6 +140,14 @@ class OverviewWindow : public QWidget {
     bool m_closePending = false;
     bool m_hostManaged = false;
     bool m_exitStarted = false;
+    bool m_exitWindowMotion = false;
+    bool m_windowDragActive = false;
+    bool m_windowRebuildPending = false;
+    bool m_spaceStripExpanded = false;
+    bool m_contentReady = false;
+    QImage m_entryBackdrop;
+    QImage m_wallpaper;
+    QRect m_backdropSource;
     int m_selected = 0;
     int m_originSpace = 0;
     int m_pendingCommit = -1;
@@ -133,8 +156,6 @@ class OverviewWindow : public QWidget {
     QTimer *m_holdTimer = nullptr;
 
     QWidget *m_root = nullptr;
-    QLabel *m_header = nullptr;
-    QLabel *m_hint = nullptr;
     QHBoxLayout *m_cardRow = nullptr;
     QWidget *m_spaceStripHost = nullptr;
     AddSpaceButton *m_addSpaceBtn = nullptr;
@@ -144,5 +165,18 @@ class OverviewWindow : public QWidget {
     QVector<SpaceCardWidget *> m_cards;
     QVector<WindowPreviewWidget *> m_windowPreviews;
 
+    struct EntryWindow {
+        QImage image;
+        int z = 0;
+        QRectF from;
+        QRectF to;
+    };
+    QVector<EntryWindow> m_entryWindows;
+    QPixmap m_entryStrip;
+    QRectF m_entryStripTarget;
+    qreal m_enterProgress = 1.0;
+    bool m_enterMotion = false;
     QPropertyAnimation *m_fadeAnim = nullptr;
+    QVariantAnimation *m_stripAnim = nullptr;
+    qreal m_stripProgress = 0.0;
 };

@@ -98,18 +98,18 @@ QSize SpaceCardWidget::previewSizeForAspect() const
 void SpaceCardWidget::applyAspectLayout()
 {
     const QSize s = previewSizeForAspect();
-    m_preview->setFixedSize(s);
+    m_preview->setFixedSize(s.width(), qRound(s.height() * m_previewProgress));
     setMinimumWidth(s.width() + 28);
     setMaximumWidth(s.width() + 40);
-    setMinimumHeight(s.height() + (m_compact ? 56 : 72));
-    setMaximumHeight(s.height() + (m_compact ? 64 : 88));
+    const int height = qRound(44 + (s.height() + (m_compact ? 60 : 80) - 44) * m_previewProgress);
+    setFixedHeight(height);
     updateGeometry();
 }
 
 QSize SpaceCardWidget::sizeHint() const
 {
     const QSize s = previewSizeForAspect();
-    return {s.width() + 28, s.height() + (m_compact ? 60 : 80)};
+    return {s.width() + 28, qRound(44 + (s.height() + (m_compact ? 60 : 80) - 44) * m_previewProgress)};
 }
 
 QSize SpaceCardWidget::minimumSizeHint() const
@@ -129,6 +129,21 @@ void SpaceCardWidget::setCompact(bool compact)
                       "QLabel { color: #f0f0f0; font-size: 14px; font-weight: 600; border: none; background: transparent; }")
                 : QStringLiteral(
                       "QLabel { color: #f0f0f0; font-size: 16px; font-weight: 600; border: none; background: transparent; }"));
+    applyAspectLayout();
+    paintPixmap();
+}
+
+void SpaceCardWidget::setPreviewVisible(bool visible)
+{
+    m_previewVisible = visible;
+    setPreviewProgress(visible ? 1.0 : 0.0);
+}
+
+void SpaceCardWidget::setPreviewProgress(qreal progress)
+{
+    m_previewProgress = qBound(0.0, progress, 1.0);
+    m_previewVisible = m_previewProgress > 0.0;
+    m_preview->setVisible(m_previewVisible);
     applyAspectLayout();
     paintPixmap();
 }
@@ -363,7 +378,10 @@ void SpaceCardWidget::mouseMoveEvent(QMouseEvent *event)
             m_draggingReorder = true;
         }
         if (m_draggingReorder) {
-            QWidget *w = QApplication::widgetAt(event->globalPosition().toPoint());
+            // The pressed card owns this mouse sequence. Resolve its sibling
+            // inside the same overview, without a desktop-wide native hit test.
+            QWidget *root = window();
+            QWidget *w = root->childAt(root->mapFromGlobal(event->globalPosition().toPoint()));
             while (w && w != this) {
                 if (auto *card = qobject_cast<SpaceCardWidget *>(w)) {
                     const int target = card->spaceIndex();
