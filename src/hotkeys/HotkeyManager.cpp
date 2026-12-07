@@ -48,8 +48,10 @@ int actionToId(int action)
 int idToAction(int id)
 {
     switch (id) {
+    case kIdPrev + 100:
     case kIdPrev:
         return HotkeyManager::SwitchPrevSpace;
+    case kIdNext + 100:
     case kIdNext:
         return HotkeyManager::SwitchNextSpace;
     case kIdOverview:
@@ -68,7 +70,45 @@ int idToAction(int id)
 }
 
 HHOOK g_llHookHandle = nullptr;
+HHOOK g_mouseHookHandle = nullptr;
+std::atomic<HWND> g_taskbarBridge{nullptr};
+std::atomic<bool> g_taskbarGuardEnabled{false};
 HotkeyManager *g_manager = nullptr;
+
+LRESULT CALLBACK taskbarBridgeProc(HWND hwnd, UINT message, WPARAM deadline, LPARAM param)
+{
+    if (message == HotkeyManager::TaskbarPressMessage) {
+        if (g_manager)
+            g_manager->notifyTaskbarPress(ULONGLONG(deadline));
+        return 0;
+    }
+    return ::DefWindowProcW(hwnd, message, deadline, param);
+}
+
+LRESULT CALLBACK llTaskbarMouseProc(int code, WPARAM message, LPARAM data)
+{
+    if (code == HC_ACTION && g_taskbarGuardEnabled.load() &&
+        (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP)) {
+        const auto *mouse = reinterpret_cast<const MSLLHOOKSTRUCT *>(data);
+        const HWND root = ::GetAncestor(::WindowFromPoint(mouse->pt), GA_ROOT);
+        wchar_t className[64]{};
+        ::GetClassNameW(root, className, 64);
+        if (wcscmp(className, L"Shell_TrayWnd") == 0 ||
+            wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) {
+            if (HWND bridge = g_taskbarBridge.load()) {
+                // Complete the GUI cover BEFORE handing the original click to
+                // Explorer. A bounded wait keeps both LL hooks responsive.
+                DWORD_PTR result = 0;
+                constexpr UINT budgetMs = 150;
+                ::SendMessageTimeoutW(bridge, HotkeyManager::TaskbarPressMessage,
+                                      WPARAM(::GetTickCount64() + budgetMs), 0,
+                                      SMTO_ABORTIFHUNG | SMTO_BLOCK, budgetMs, &result);
+            }
+        }
+    }
+    // Always pass through the real click, including on timeout/failure.
+    return ::CallNextHookEx(g_mouseHookHandle, code, message, data);
+}
 
 // --- hook-thread shared state (ctor installs the hook on its own thread) ---
 std::atomic<bool> g_hookReady{false};
@@ -91,12 +131,13 @@ std::atomic<bool> g_winDeferred{false};  // saw Win down, not yet forwarded to t
 std::atomic<bool> g_winForwarded{false}; // deferred Win down was flushed via SendInput
 std::atomic<bool> g_ateChordKey{false};  // a MOD_WIN binding swallowed its trigger key
 UINT g_pendingWinVk = VK_LWIN;
-// Edge tracker for "is a physical Win key down" (bit1=LWIN, bit2=RWIN).
-// Idempotent set/clear — a plain per-down counter drifts on auto-repeat
-// repeats or a missed up, permanently faking the Win modifier (that made a
-// lone Tab match Win+Tab). Binding match no longer reads this at all; it
-// only gates entering the defer state.
-std::atomic<UINT> g_winHeld{0};
+// Physical Win key state, per key — idempotent: set on down, cleared on ANY
+// up (even an unmatched one, which self-heals). The old per-press counter
+// could leak (a duplicate down with a single up left it >0 forever) and made
+// every later bare Tab read "Win held" → match Win+Tab → open the preview
+// with Win not pressed.
+bool g_winLPhys = false;
+bool g_winRPhys = false;
 
 // Tracked modifiers (updated even for swallowed keys). OR'd with async state.
 bool g_tCtrl = false;
@@ -204,9 +245,14 @@ void readMods(bool *ctrl, bool *alt, bool *shift, bool *win)
     *ctrl = g_tCtrl || ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
     *alt = g_tAlt || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     *shift = g_tShift || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-    const int asyncWin =
-        (GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
-    *win = HotkeyManager::winModifierActive(g_winDeferred.load(), asyncWin != 0);
+    // Sample the PHYSICAL Win state at this key's own event time (the hook
+    // tracked the Win down BEFORE swallowing it, so per-key state covers the
+    // deferred case even when GetAsyncKeyState misses it). Deliberately no
+    // override from g_winDeferred: a stale deferred flag must never fake
+    // "Win held" for a bare Tab.
+    *win = HotkeyManager::winModifierDown(
+        g_winLPhys, g_winRPhys,
+        ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0);
 }
 
 LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -218,15 +264,24 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
             const UINT vk = kb->vkCode;
             const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
             const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
-            bool firstWinDown = false;
 
             if (isModVk(vk)) {
                 if (vk == VK_LWIN || vk == VK_RWIN) {
-                    if (isDown) {
-                        firstWinDown = HotkeyManager::trackWinDown(vk);
+                    const bool wasHeld = g_winLPhys || g_winRPhys;
+                    // Idempotent per-key state: down sets, up clears (an
+                    // unmatched up still clears — self-heals a stuck flag).
+                    if (isDown)
+                        (vk == VK_LWIN ? g_winLPhys : g_winRPhys) = true;
+                    else
+                        (vk == VK_LWIN ? g_winLPhys : g_winRPhys) = false;
+                    if (isDown)
                         g_pendingWinVk = vk;
-                    } else {
-                        HotkeyManager::trackWinUp(vk);
+                    const bool held = g_winLPhys || g_winRPhys;
+                    if (held != wasHeld) {
+                        QMetaObject::invokeMethod(g_manager, [held]() {
+                            if (g_manager)
+                                emit g_manager->winHoldChanged(held);
+                        }, Qt::QueuedConnection);
                     }
                 } else if (isDown || isUp) {
                     trackModifier(vk, isDown);
@@ -254,22 +309,13 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
             // Physical Win key: defer / swallow so the shell never sees a
             // bare or Ctrl+Win tap (those open the Windows/Start menu).
             if (g_winArmed && (vk == VK_LWIN || vk == VK_RWIN)) {
-                if (isDown) {
-                    if (firstWinDown && HotkeyManager::winKeyDownDecision(g_winArmed) ==
-                                            HotkeyManager::WinDownDecision::Defer) {
-                        g_winDeferred = true;
-                        g_winForwarded = false;
-                        g_ateChordKey = false;
-                        g_pendingWinVk = vk;
-                        return 1;
-                    }
-                    // Auto-repeat while the first down is still deferred:
-                    // swallow, but never restart the chord state machine
-                    // (re-deferring would clobber forwarded/ate).
-                    if (g_winDeferred)
-                        return 1;
-                    // Otherwise the down was forwarded (flush) or the edge
-                    // survived an arm() — pass repeats like a normal held key.
+                if (isDown && HotkeyManager::winKeyDownDecision(g_winArmed) ==
+                                  HotkeyManager::WinDownDecision::Defer) {
+                    g_winDeferred = true;
+                    g_winForwarded = false;
+                    g_ateChordKey = false;
+                    g_pendingWinVk = vk;
+                    return 1;
                 }
                 if (isUp) {
                     if (g_winDeferred && !g_winForwarded) {
@@ -294,6 +340,10 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 
             bool c = false, a = false, s = false, w = false;
             readMods(&c, &a, &s, &w);
+            // No deferred override here: the physical Win state read above
+            // already covers a deferred (swallowed-but-tracked) Win down, and
+            // forcing w=true off g_winDeferred is exactly what let a stale
+            // flag hand a bare Tab to the Win+Tab binding.
 
             // Snapshot — the hook thread must not touch main-owned m_bindings.
             QVector<HotkeyManager::Binding> bindings;
@@ -310,8 +360,17 @@ LRESULT CALLBACK llKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
                     continue;
                 // One physical press → one action: ignore auto-repeat downs
                 // (still swallowed so apps never see the repeat either).
-                if (isDown && HotkeyManager::keyDownEmits(vk))
-                    emitAction(b.action);
+                if (isDown && HotkeyManager::keyDownEmits(vk)) {
+                    if (b.action == HotkeyManager::ToggleOverview && b.vk == VK_TAB &&
+                        b.modifiers == MOD_WIN) {
+                        QMetaObject::invokeMethod(g_manager, [] {
+                            if (g_manager)
+                                emit g_manager->tabPressed();
+                        }, Qt::QueuedConnection);
+                    } else {
+                        emitAction(b.action);
+                    }
+                }
                 // Swallow down AND up so Windows virtual-desktop / Task View
                 // never sees Win+Tab or Ctrl+Win+←/→.
                 if ((b.modifiers & MOD_WIN) != 0)
@@ -343,31 +402,6 @@ void HotkeyManager::keyUpSeen(UINT vk)
     g_keysDown.remove(vk);
 }
 
-bool HotkeyManager::trackWinDown(UINT vk)
-{
-    const UINT bit = (vk == VK_LWIN) ? 1u : 2u;
-    // True only when NO Win key was down before this event — auto-repeat
-    // repeats and LWIN/RWIN double-fires must not restart the chord.
-    return g_winHeld.fetch_or(bit) == 0;
-}
-
-void HotkeyManager::trackWinUp(UINT vk)
-{
-    Q_UNUSED(vk)
-    // Any Win release ends the edge (tolerates drivers that pair an LWIN
-    // down with an RWIN up).
-    g_winHeld.store(0);
-}
-
-bool HotkeyManager::winModifierActive(bool deferred, bool asyncWinDown)
-{
-    // Only self-correcting sources: a live defer (Win down swallowed by us,
-    // possibly invisible to GetAsyncKeyState) or the system's own key state.
-    // Never a hook-local counter — those drift and made a lone Tab match
-    // Win+Tab after the System preset was armed.
-    return deferred || asyncWinDown;
-}
-
 bool HotkeyManager::isWindowSwitchChord(UINT vk, bool altDown)
 {
     return altDown && vk == VK_TAB;
@@ -389,6 +423,14 @@ HotkeyManager::HotkeyManager(QObject *parent)
     if (qApp)
         qApp->installNativeEventFilter(this);
     g_manager = this;
+    WNDCLASSW bridgeClass{};
+    bridgeClass.lpfnWndProc = taskbarBridgeProc;
+    bridgeClass.hInstance = ::GetModuleHandleW(nullptr);
+    bridgeClass.lpszClassName = L"SpaceWMTaskbarInputBridge";
+    ::RegisterClassW(&bridgeClass);
+    m_taskbarBridge = ::CreateWindowExW(0, bridgeClass.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                        HWND_MESSAGE, nullptr, bridgeClass.hInstance, nullptr);
+    g_taskbarBridge.store(m_taskbarBridge);
 
     // Install the LL hook ON ITS OWN THREAD: Windows silently removes hooks
     // whose installer thread stops answering within LowLevelHooksTimeout,
@@ -401,6 +443,10 @@ HotkeyManager::HotkeyManager(QObject *parent)
     QObject::connect(m_hookThread, &QThread::started, []() {
         g_llHookHandle =
             SetWindowsHookExW(WH_KEYBOARD_LL, llKeyboardProc, GetModuleHandleW(nullptr), 0);
+        g_mouseHookHandle =
+            SetWindowsHookExW(WH_MOUSE_LL, llTaskbarMouseProc, GetModuleHandleW(nullptr), 0);
+        spacelog::info(g_mouseHookHandle ? QStringLiteral("LL taskbar mouse hook installed")
+                                         : QStringLiteral("LL taskbar mouse hook FAILED"));
         spacelog::info(g_llHookHandle
                            ? QStringLiteral("LL keyboard hook installed (hook thread)")
                            : QStringLiteral("LL keyboard hook FAILED — RegisterHotKey fallback"));
@@ -413,6 +459,8 @@ HotkeyManager::HotkeyManager(QObject *parent)
 
 HotkeyManager::~HotkeyManager()
 {
+    g_taskbarGuardEnabled.store(false);
+    g_taskbarBridge.store(nullptr);
     unregisterAll();
     // Stop new callbacks, join the hook thread, THEN free shared state —
     // an in-flight callback runs on the hook thread and must not observe a
@@ -420,6 +468,10 @@ HotkeyManager::~HotkeyManager()
     if (g_llHookHandle) {
         UnhookWindowsHookEx(g_llHookHandle);
         g_llHookHandle = nullptr;
+    }
+    if (g_mouseHookHandle) {
+        UnhookWindowsHookEx(g_mouseHookHandle);
+        g_mouseHookHandle = nullptr;
     }
     if (m_hookThread) {
         m_hookThread->quit();
@@ -429,7 +481,7 @@ HotkeyManager::~HotkeyManager()
         g_manager = nullptr;
         g_winArmed = false;
         resetWinChordState();
-        g_winHeld.store(0);
+        g_winLPhys = g_winRPhys = false;
         g_tCtrl = g_tAlt = g_tShift = false;
         g_consumeEscape.store(false);
         QMutexLocker lock(&g_hookBindingsMutex);
@@ -437,6 +489,19 @@ HotkeyManager::~HotkeyManager()
     }
     if (qApp)
         qApp->removeNativeEventFilter(this);
+    if (m_taskbarBridge)
+        ::DestroyWindow(m_taskbarBridge);
+}
+
+void HotkeyManager::setTaskbarGuardEnabled(bool enabled)
+{
+    g_taskbarGuardEnabled.store(enabled);
+}
+
+void HotkeyManager::notifyTaskbarPress(ULONGLONG deadline)
+{
+    if (g_taskbarGuardEnabled.load() && ::GetTickCount64() < deadline)
+        emit taskbarPressed();
 }
 
 QString HotkeyManager::defaultSequence(int action)
@@ -662,6 +727,15 @@ HotkeyManager::WinUpDecision HotkeyManager::winKeyUpDecision(bool deferredNotFor
     return WinUpDecision::InjectTap;
 }
 
+bool HotkeyManager::winModifierDown(bool lPhysDown, bool rPhysDown, bool asyncDown)
+{
+    // Physical hook state first (covers a deferred Win down that
+    // GetAsyncKeyState may not yet report), async as the fallback. A MOD_WIN
+    // chord key (Tab for Win+Tab) takes over ONLY when this is true — with
+    // Win released it must stay false so the bare Tab passes through.
+    return lPhysDown || rPhysDown || asyncDown;
+}
+
 bool HotkeyManager::usesWinBindings() const
 {
     return bindingsUseWin(m_bindings);
@@ -688,11 +762,6 @@ bool HotkeyManager::armFromBindings()
     unregisterAll();
     g_winArmed = bindingsUseWin(m_bindings);
     resetWinChordState();
-    // Heal stale Win-edge state: with no Win key physically down, any
-    // recorded edge is drift from before this arm (missed up / repeat
-    // inflation) and would silently skip the defer on later presses.
-    if (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0)
-        g_winHeld.store(0);
     // Publish the snapshot the hook thread reads (it must not touch
     // main-owned m_bindings).
     {
@@ -703,7 +772,11 @@ bool HotkeyManager::armFromBindings()
     const bool llOk = g_llHookHandle != nullptr;
     if (!llOk) {
         for (const auto &b : m_bindings) {
-            const int id = actionToId(b.action);
+            const int baseId = actionToId(b.action);
+            const int id = baseId + (((b.modifiers & MOD_WIN) &&
+                                      (b.action == SwitchPrevSpace || b.action == SwitchNextSpace))
+                                         ? 100
+                                         : 0);
             if (!id)
                 continue;
             if (::RegisterHotKey(nullptr, id, b.modifiers | MOD_NOREPEAT, b.vk)) {
@@ -729,6 +802,16 @@ bool HotkeyManager::registerDefaults()
             if (sequenceToBinding(a, defaultSequence(a), &b))
                 m_bindings.push_back(b);
         }
+    }
+    // Direct space navigation always occupies Ctrl+Win arrows, alongside the
+    // configured shortcuts. Remove collisions so a chord has exactly one action.
+    for (int action : {SwitchPrevSpace, SwitchNextSpace}) {
+        Binding navigation;
+        sequenceToBinding(action, systemSequence(action), &navigation);
+        m_bindings.removeIf([&](const Binding &b) {
+            return b.vk == navigation.vk && b.modifiers == navigation.modifiers;
+        });
+        m_bindings.push_back(navigation);
     }
     return armFromBindings();
 }

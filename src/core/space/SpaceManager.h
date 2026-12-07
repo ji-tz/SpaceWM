@@ -17,6 +17,12 @@ class SpaceManager : public QObject {
 
     void refreshMonitors();
 
+    // Applies an explicit monitor list (refreshMonitors() = enumerate + this).
+    // Handles whose monitor vanished lose their space lists with it — survivors
+    // are re-homed onto a live monitor's current space instead of being purged.
+    // Public as the test seam for that recovery (tests inject fake handles).
+    void applyMonitorEntries(const QVector<MonitorEntry> &list);
+
     QVector<MonitorSpaces *> monitors();
     MonitorSpaces *monitorOf(HMONITOR hmon);
     MonitorSpaces *monitorAt(const QPoint &globalPos);
@@ -27,7 +33,9 @@ class SpaceManager : public QObject {
     int currentSpaceIndex(HMONITOR hmon) const;
     QString spaceName(HMONITOR hmon, int index) const;
 
-    bool switchSpace(HMONITOR hmon, int index, bool animateHint = true);
+    // Switch to a specific space or move one step without wrapping.
+    bool switchSpace(HMONITOR hmon, int index, bool animateHint = true, int directionHint = 0);
+    bool switchAdjacentSpace(HMONITOR hmon, int direction);
 
     // Live-preview a space while the overview overlay is open:
     // updates currentIndex + cloak immediately (no flash). Same index still
@@ -47,6 +55,34 @@ class SpaceManager : public QObject {
     bool trackWindow(HWND hwnd);
     void untrackWindow(HWND hwnd);
 
+    // WindowTracker::windowMoved entry (main + integration flow share it):
+    // a cross-monitor move re-homes an OWNED window into the target
+    // monitor's current space; unowned ones go through normal discovery.
+    void onWindowMoved(HWND hwnd);
+
+    // WindowTracker::windowHidden entry (main + integration flow share it):
+    // the owning app hid a tracked window (SW_HIDE — how apps close their
+    // transient dialogs). Such windows are auto-untracked so they leave the
+    // preview; re-show re-tracks them through the SHOW (windowCreated) path.
+    void onWindowHidden(HWND hwnd);
+
+    // Foreground activation follows the existing owner; never moves the window.
+    // Returns true for a live, non-minimized managed window.
+    bool onWindowForeground(HWND hwnd);
+    bool foregroundSwitchInProgress() const { return m_foregroundSwitch; }
+
+    // Pure proportional map of a physical window RECT from src monitor rect
+    // to dst monitor rect: position and size keep their screen-relative
+    // fractions (identity when src == dst, input on degenerate rects).
+    static RECT mapRectToMonitor(const RECT &win, const RECT &src, const RECT &dst);
+
+    // Physically move hwnd onto target monitor, size/position scaled by the
+    // screen ratio (overview cross-monitor drop — ownership moves first via
+    // assignWindow, this makes the window actually LAND on the new display).
+    // Re-asserts the rect once if the app resizes on WM_DPICHANGED (mixed
+    // DPI). No-op when the mapped rect equals the current one; skips iconic.
+    bool moveWindowToMonitor(HWND hwnd, HMONITOR target);
+
     void setOverviewOpen(bool open);
     bool overviewOpen() const { return m_overviewOpen; }
 
@@ -63,7 +99,8 @@ class SpaceManager : public QObject {
 
     // Composite wallpaper (full-bleed) + cached window shots in Z-order.
     // Call only when that space's membership changes (or once on overview open).
-    void rebuildSpaceScreenshot(HMONITOR hmon, int index);
+    void rebuildSpaceScreenshot(HMONITOR hmon, int index, const QSize &maxSize = QSize(640, 360),
+                                bool cachedOnly = false);
 
     // Overview entry: rebuild EVERY space on EVERY monitor once, then cache.
     void buildAllSpacePreviews();
@@ -71,16 +108,16 @@ class SpaceManager : public QObject {
     // Fill null screenshots only (cheap). Prefer buildAllSpacePreviews on open.
     void seedScreenshots();
 
-    // Preview open step 1 — desktop intact, BEFORE the overview masks are up:
-    // drop + recapture every on-screen managed window. The screen fallback is
-    // only honest at this point (after masks it would bake the overlay in).
+    // Synchronous refresh for diagnostics/non-animation callers; honors the
+    // screen-sampling switch and preserves previous shots on capture failure.
     void refreshVisibleShots();
 
-    // Preview open step 2 — behind the masks: uncloak every managed window,
-    // then capture only windows still missing a shot (keeps switch-time shots
-    // for off-space windows — recapturing them has no screen fallback).
+    // Behind the masks: uncloak every managed window, then fill missing shots.
     // Close re-cloaks via setOverviewOpen(false).
     void warmWindowShots();
+    // Prepare only this space behind its overview cover. Current spaces refresh;
+    // off-space work fills missing shots while retaining known-good caches.
+    void prepareOverviewSpace(HMONITOR hmon, int index, bool refresh);
 
     // Drop cached shot for hwnd and re-render its owner space (SHOW/resize).
     void refreshWindowAfterUpdate(HWND hwnd);
@@ -103,7 +140,13 @@ class SpaceManager : public QObject {
     void monitorLayoutChanged();
     void windowTracked(quint64 hwnd);
     void windowUntracked(quint64 hwnd);
-    void requestSwitchAnimation(quint64 hmon, int fromIndex, int toIndex);
+    // Synchronous: capture the original monitor and cover it BEFORE any
+    // per-window capture. Never emitted while overview is open.
+    void requestSwitchCover(quint64 hmon, int fromIndex);
+    // Synchronous: shots are ready, currentIndex/cloak still describe the source.
+    // Listeners must paint an opaque first frame before returning.
+    void requestSwitchAnimation(quint64 hmon, int fromIndex, int toIndex, int direction);
+    void requestBoundaryAnimation(quint64 hmon, int direction);
     // A space's screenshot was re-rendered — overview cards should reload it.
     void spacePreviewInvalidated(quint64 hmon, int spaceIndex);
 
@@ -111,6 +154,10 @@ class SpaceManager : public QObject {
     void ensureMonitor(HMONITOR hmon);
     void cloakWindow(HWND hwnd, bool hide);
     void placeNewWindow(HWND hwnd);
+    // Put an owned-or-orphaned window into a live monitor's current space.
+    // Deliberately skips ensureMonitor/isManageable so it can never re-enter
+    // refreshMonitors() mid-iteration and never skips a still-cloaked survivor.
+    void rehomeWindow(HWND hwnd);
 
     QHash<quintptr, MonitorSpaces> m_monitors;
     struct Owner {
@@ -120,6 +167,7 @@ class SpaceManager : public QObject {
     QHash<HWND, Owner> m_owner;
 
     bool m_overviewOpen = false;
+    bool m_foregroundSwitch = false;
     bool m_animationEnabled = true;
     // Cold start: every monitor begins with exactly one space (issue #8).
     // Space lists are never persisted — added spaces are session-only.

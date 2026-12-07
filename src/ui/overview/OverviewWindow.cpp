@@ -9,6 +9,9 @@
 #include "core/window/WindowTracker.h"
 
 #include <QElapsedTimer>
+#include <QApplication>
+#include <QDragEnterEvent>
+#include <QMimeData>
 #include <QEvent>
 #include <QGraphicsOpacityEffect>
 #include <QGuiApplication>
@@ -19,6 +22,8 @@
 #include <QLayout>
 #include <QMouseEvent>
 #include <QPropertyAnimation>
+#include <QVariantAnimation>
+#include <QPainter>
 #include <QScrollArea>
 #include <QScreen>
 #include <QTimer>
@@ -36,6 +41,8 @@ OverviewWindow::OverviewWindow(SpaceManager *manager, QWidget *parent)
     setAttribute(Qt::WA_DeleteOnClose, false);
     setObjectName(QStringLiteral("OverviewRoot"));
     setAttribute(Qt::WA_TranslucentBackground, false);
+    setMouseTracking(true);
+    setAcceptDrops(true);
 
     // Model re-rendered a space (new window, move, untrack) → reload cards.
     if (m_manager) {
@@ -79,38 +86,22 @@ OverviewWindow::OverviewWindow(SpaceManager *manager, QWidget *parent)
 
     m_root = new QWidget(this);
     m_root->setObjectName(QStringLiteral("OverviewPanel"));
+    m_root->setMouseTracking(true);
+    m_root->installEventFilter(this);
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(m_root);
 
     auto *v = new QVBoxLayout(m_root);
-    v->setContentsMargins(36, 28, 36, 36);
+    v->setContentsMargins(36, 12, 36, 28);
     v->setSpacing(14);
 
-    m_header = new QLabel(m_root);
-    m_header->setStyleSheet(
-        QStringLiteral("QLabel { color: #ffffff; font-size: 22px; font-weight: 700; "
-                       "background: transparent; border: none; }"));
-    v->addWidget(m_header);
-
-    m_hint =
-        new QLabel(tr("Hover a space to preview it here · click to switch · "
-                      "drag windows below onto a space · ←/→ select · Enter confirm · Esc cancel"),
-                   m_root);
-    m_hint->setStyleSheet(QStringLiteral("QLabel { color: rgba(255,255,255,140); font-size: 13px; "
-                                         "background: transparent; border: none; }"));
-    v->addWidget(m_hint);
-
-    // --- Top: space strip ---
-    auto *spaceLabel = new QLabel(tr("Spaces"), m_root);
-    spaceLabel->setStyleSheet(
-        QStringLiteral("QLabel { color: rgba(255,255,255,180); font-size: 13px; font-weight: 600; "
-                       "background: transparent; border: none; }"));
-    v->addWidget(spaceLabel);
-
+    // Compact space names expand into previews on pointer/drag entry.
     m_spaceStripHost = new QWidget(m_root);
     m_spaceStripHost->setObjectName(QStringLiteral("SpaceStripHost"));
+    m_spaceStripHost->setMouseTracking(true);
+    m_spaceStripHost->setAcceptDrops(true);
     auto *stripOuter = new QVBoxLayout(m_spaceStripHost);
     stripOuter->setContentsMargins(0, 0, 0, 0);
     m_cardRow = new QHBoxLayout;
@@ -121,6 +112,8 @@ OverviewWindow::OverviewWindow(SpaceManager *manager, QWidget *parent)
     v->addWidget(m_spaceStripHost);
 
     m_addSpaceBtn = new AddSpaceButton(m_spaceStripHost);
+    m_addSpaceBtn->setFixedSize(36, 36);
+    m_addSpaceBtn->installEventFilter(this);
     connect(m_addSpaceBtn, &AddSpaceButton::addRequested, this, [this]() { addSpaceFromStrip(); });
     connect(m_addSpaceBtn, &AddSpaceButton::windowDropped, this,
             [this](quint64 hwnd) { addSpaceAndPlaceWindow(hwnd); });
@@ -136,7 +129,9 @@ OverviewWindow::OverviewWindow(SpaceManager *manager, QWidget *parent)
     // window scroll installed after creation below
 
     // --- Bottom: draggable windows ---
-    auto *winLabel = new QLabel(tr("Windows in the previewed space — drag onto a space"), m_root);
+    auto *winLabel = new QLabel(tr("Select a window · Move to the top to show spaces · "
+                                   "Drag a window to a space · Esc to cancel"),
+                                m_root);
     winLabel->setStyleSheet(
         QStringLiteral("QLabel { color: rgba(255,255,255,180); font-size: 13px; font-weight: 600; "
                        "background: transparent; border: none; }"));
@@ -156,14 +151,18 @@ OverviewWindow::OverviewWindow(SpaceManager *manager, QWidget *parent)
     m_windowStack = new QVBoxLayout(m_windowHost);
     m_windowStack->setContentsMargins(0, 0, 0, 0);
     m_windowStack->setSpacing(12);
-    m_windowStack->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_windowStack->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
     m_windowScroll->setWidget(m_windowHost);
     m_windowScroll->setWidgetResizable(true);
     m_windowScroll->installEventFilter(this);
+    m_windowScroll->viewport()->setMouseTracking(true);
+    m_windowScroll->viewport()->installEventFilter(this);
+    m_windowHost->setMouseTracking(true);
+    m_windowHost->installEventFilter(this);
     v->addWidget(m_windowScroll, 1);
 
     setWindowFlags(windowFlags() | Qt::WindowStaysOnTopHint);
-    setStyleSheet(QStringLiteral("#OverviewRoot { background: rgba(8, 8, 12, 215); }"
+    setStyleSheet(QStringLiteral("#OverviewRoot { background: #202430; }"
                                  "#OverviewPanel { background: transparent; }"));
 }
 
@@ -199,8 +198,13 @@ bool OverviewWindow::placeWindowInSpace(HWND hwnd, int spaceIndex)
     if (!m || spaceIndex < 0 || spaceIndex >= m->spaces.size())
         return false;
 
-    if (!m_manager->trackWindow(hwnd))
+    if (!m_manager->trackWindow(hwnd)) {
+        spacelog::warn(QStringLiteral("placeWindow failed: trackWindow hwnd=0x%1 mon=0x%2 space=%3")
+                           .arg(quintptr(hwnd), 0, 16)
+                           .arg(quintptr(m_hmon), 0, 16)
+                           .arg(spaceIndex));
         return false;
+    }
 
     // Source space/monitor before the move so we can refresh the vacated card.
     const int srcSpace = m_manager->spaceOfWindow(hwnd);
@@ -208,8 +212,26 @@ bool OverviewWindow::placeWindowInSpace(HWND hwnd, int spaceIndex)
     // Stay on the space we are viewing — do NOT jump to the drop target.
     const int stay = m->currentIndex;
 
-    if (!m_manager->assignWindow(hwnd, m_hmon, spaceIndex))
+    if (!m_manager->assignWindow(hwnd, m_hmon, spaceIndex)) {
+        spacelog::warn(
+            QStringLiteral("placeWindow failed: assignWindow hwnd=0x%1 mon=0x%2 space=%3")
+                .arg(quintptr(hwnd), 0, 16)
+                .arg(quintptr(m_hmon), 0, 16)
+                .arg(spaceIndex));
         return false;
+    }
+    if (srcMon && srcMon != m_hmon) {
+        spacelog::info(
+            QStringLiteral("placeWindow cross-monitor hwnd=0x%1 from=0x%2 to=0x%3 space=%4")
+                .arg(quintptr(hwnd), 0, 16)
+                .arg(quintptr(srcMon), 0, 16)
+                .arg(quintptr(m_hmon), 0, 16)
+                .arg(spaceIndex));
+        // Ownership moved above — now make the window actually LAND on the
+        // target display: size/position remapped by the screen ratio, so it
+        // is not left stranded on the monitor it came from.
+        m_manager->moveWindowToMonitor(hwnd, m_hmon);
+    }
 
     // Destination card (window now lives there — may be hidden).
     refreshCardScreenshot(spaceIndex);
@@ -245,6 +267,7 @@ bool OverviewWindow::previewSpace(int spaceIndex)
         return true;
 
     m_selected = spaceIndex;
+    emit spacePreparationRequested(spaceIndex);
     refreshCardBadges();
     rebuildWindowPreviews();
     refreshCardScreenshot(spaceIndex);
@@ -270,6 +293,16 @@ bool OverviewWindow::activateWindowPreview(HWND hwnd)
     return true;
 }
 
+void OverviewWindow::closeWindowPreview(HWND hwnd)
+{
+    if (!hwnd || !::IsWindow(hwnd))
+        return;
+    // Graceful close: the app may prompt to save; the tile then disappears
+    // through windowDestroyed → untrack → windowUntracked → strip rebuild.
+    spacelog::info(QStringLiteral("tile close requested hwnd=0x%1").arg(quintptr(hwnd), 0, 16));
+    ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
 void OverviewWindow::pinToMonitorPhysically()
 {
     if (!m_hmon)
@@ -291,24 +324,27 @@ void OverviewWindow::openOnMonitor(HMONITOR hmon, bool takeFocus)
     if (m_closePending)
         return;
 
-    // Desktop intact: refresh on-screen shots (screen fallback honest here).
-    if (m_manager && !m_hostManaged)
-        m_manager->refreshVisibleShots();
-
-    // 1) Dark mask first so uncloak/capture is never visible on the desktop.
+    // Hold the original desktop while preparing just this monitor.
     beginPanelOpen(hmon, takeFocus);
+    if (!m_open)
+        return;
 
     if (m_manager && !m_hostManaged) {
+        // 2) Refresh behind the mask without sampling the covered screen.
         m_manager->setOverviewOpen(true);
-        m_manager->warmWindowShots();
-        m_manager->buildAllSpacePreviews();
+        const int current = m_manager->currentSpaceIndex(hmon);
+        m_manager->prepareOverviewSpace(hmon, current, true);
+        for (int i = 0; i < m_manager->spaceCount(hmon); ++i)
+            if (i != current)
+                m_manager->prepareOverviewSpace(hmon, i, false);
     }
-    // Host path: mask already up; Host runs refresh/warm/build then populateOpenContent.
+    // Host callers use beginPanelOpen and staged preparation instead.
 
     populateOpenContent();
 }
 
-void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus)
+void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus, const QImage &backdrop,
+                                    const QImage &wallpaper)
 {
     if (m_closePending)
         return;
@@ -317,10 +353,47 @@ void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus)
     if (!m)
         return;
 
+    QElapsedTimer openingTimer;
+    openingTimer.start();
+    qint64 previousNs = 0;
+    const auto checkpoint = [&](const QString &phase) {
+        const qint64 now = openingTimer.nsecsElapsed();
+        spacelog::info(QStringLiteral("overview panel open mon=0x%1 phase=%2 ms=%3 total_ms=%4")
+                           .arg(quintptr(hmon), 0, 16)
+                           .arg(phase)
+                           .arg(double(now - previousNs) / 1000000.0, 0, 'f', 3)
+                           .arg(double(now) / 1000000.0, 0, 'f', 3));
+        previousNs = openingTimer.nsecsElapsed();
+    };
     cancelAnimations();
     cancelSoftPreviewHold();
+    m_spaceStripExpanded = false;
+    m_stripProgress = 0.0;
+    m_addSpaceBtn->setFixedSize(36, 36);
     m_hmon = hmon;
     m_exitStarted = false;
+    m_contentReady = false;
+    // Standalone callers capture before show; hosts supply copies taken before
+    // ANY panel was visible. Never sample the screen while overview is open.
+    m_entryBackdrop = backdrop;
+    if (m_entryBackdrop.isNull() && !m_manager->overviewOpen() && thumbs::screenSamplingEnabled())
+        m_entryBackdrop = thumbs::captureMonitor(m->physRect, QSize());
+    checkpoint(QStringLiteral("resetAndBackdrop"));
+    m_wallpaper = wallpaper;
+    if (m_wallpaper.isNull())
+        m_wallpaper =
+            thumbs::wallpaperFilled(m->physRect, QSize(m->physRect.right - m->physRect.left,
+                                                       m->physRect.bottom - m->physRect.top));
+    checkpoint(QStringLiteral("wallpaperFilled"));
+    if (m_entryBackdrop.isNull())
+        m_entryBackdrop = m_wallpaper;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    RECT workRect = m->physRect;
+    if (::GetMonitorInfoW(hmon, &info))
+        workRect = info.rcWork;
+    m_backdropSource = QRect(workRect.left - m->physRect.left, workRect.top - m->physRect.top,
+                             workRect.right - workRect.left, workRect.bottom - workRect.top);
 
     // Cover the work area only — taskbar remains on top / visible.
     const QRect work = monitors::logicalWorkArea(hmon);
@@ -328,10 +401,18 @@ void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus)
     m_originSpace = m->currentIndex;
     m_selected = qBound(0, m->currentIndex, qMax(0, m_cards.size() - 1));
     m_open = true;
+    m_animating = true; // includes staged preparation, not only the enter fade
     m_closePending = false;
+    m_exitWindowMotion = false;
     m_pendingCommit = -1;
+    checkpoint(QStringLiteral("workAreaAndGeometry"));
 
-    show();
+    // Hold content invisible over the frozen desktop until motion is ready;
+    // the entry background stays opaque throughout preparation.
+    auto *eff = new QGraphicsOpacityEffect(m_root);
+    eff->setOpacity(0.0);
+    m_root->setGraphicsEffect(eff);
+
     // Stale content must not be visible while warm/build runs behind the
     // mask (old CURRENT pill / old tiles for seconds on heavy machines) —
     // populateOpenContent shows them again once cards are rebuilt.
@@ -340,8 +421,21 @@ void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus)
     if (m_windowScroll)
         m_windowScroll->hide();
     setWindowOpacity(1.0);
+    // Disable the OS show transition: Qt already animates content over the
+    // mask. Windows must not reveal/animate a stale backing store first.
+    const BOOL disableTransitions = TRUE;
+    ::DwmSetWindowAttribute(reinterpret_cast<HWND>(winId()), DWMWA_TRANSITIONS_FORCEDISABLED,
+                            &disableTransitions, sizeof(disableTransitions));
+    checkpoint(QStringLiteral("hideContentAndNativeSetup"));
+    pinToMonitorPhysically();
+    checkpoint(QStringLiteral("pinBeforeShow"));
+    show();
+    checkpoint(QStringLiteral("show"));
     pinToMonitorPhysically();
     raise();
+    checkpoint(QStringLiteral("pinAndRaise"));
+    repaint();
+    checkpoint(QStringLiteral("repaint"));
     if (takeFocus) {
         activateWindow();
         setFocus(Qt::ActiveWindowFocusReason);
@@ -349,6 +443,34 @@ void OverviewWindow::beginPanelOpen(HMONITOR hmon, bool takeFocus)
             ::SetForegroundWindow(h);
             ::SetFocus(h);
         }
+    }
+    checkpoint(QStringLiteral("focus"));
+}
+
+void OverviewWindow::paintEvent(QPaintEvent *event)
+{
+    QWidget::paintEvent(event);
+    QPainter painter(this);
+    painter.fillRect(rect(), QColor(32, 36, 48));
+    const QImage &background = m_contentReady ? m_wallpaper : m_entryBackdrop;
+    if (!background.isNull())
+        painter.drawImage(rect(), background, m_backdropSource);
+    if (m_contentReady)
+        painter.fillRect(rect(), QColor(8, 8, 12,
+                                       m_exitWindowMotion ? int(120 * m_enterProgress) : 120));
+    if (m_enterMotion) {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        for (int i = 0; i < m_entryWindows.size(); ++i)
+            painter.drawImage(entryWindowRect(i), m_entryWindows[i].image);
+        painter.drawPixmap(entryStripRect(), m_entryStrip, QRectF(m_entryStrip.rect()));
+    }
+    // The original desktop and the reconstructed window images are not
+    // pixel-identical (occlusion, shadows and untracked windows). Fade the
+    // frozen desktop away as entry motion begins instead of replacing it in
+    // one frame. Exit uses its own reverse motion and must not use this veil.
+    if (m_contentReady && m_enterMotion && !m_exitWindowMotion && !m_entryBackdrop.isNull()) {
+        painter.setOpacity(1.0 - qBound(0.0, m_enterProgress, 1.0));
+        painter.drawImage(rect(), m_entryBackdrop, m_backdropSource);
     }
 }
 
@@ -413,6 +535,10 @@ void OverviewWindow::startPanelEnterAnimation()
 {
     if (!m_open || m_closePending)
         return;
+    m_contentReady = true;
+    update();
+    if (!m_enterMotion)
+        preparePanelEnterAnimation();
     playEnterAnimation();
 }
 
@@ -431,6 +557,7 @@ void OverviewWindow::closeOverview(bool commit)
     }
 
     m_pendingCommit = commit ? m_selected : -1;
+    m_exitWindowMotion = commit;
     m_open = false;
     m_closePending = true;
     cancelAnimations();
@@ -461,8 +588,9 @@ void OverviewWindow::closeOverview(bool commit)
     }
 }
 
-void OverviewWindow::prepareClose()
+void OverviewWindow::prepareClose(bool animateWindows)
 {
+    m_exitWindowMotion = animateWindows;
     m_open = false;
     m_closePending = true;
     m_exitStarted = false;
@@ -477,9 +605,7 @@ void OverviewWindow::startExit()
     if (m_exitStarted)
         return;
     m_exitStarted = true;
-    // Cloak BEFORE the mask starts fading: overview warm uncloaked every
-    // managed window, and setOverviewOpen(false) only recloaks after the
-    // panels are gone — without this off-space windows flash on the desktop.
+    // Reconcile any visibility changes while the mask still covers the desktop.
     if (m_manager)
         m_manager->recloakNow();
     cancelAnimations();
@@ -489,6 +615,7 @@ void OverviewWindow::startExit()
 void OverviewWindow::forceHide()
 {
     cancelAnimations();
+    m_exitWindowMotion = false;
     m_open = false;
     m_closePending = false;
     m_exitStarted = false;
@@ -528,6 +655,15 @@ void OverviewWindow::finishClose()
 
 void OverviewWindow::cancelAnimations()
 {
+    if (m_stripAnim) {
+        m_stripAnim->stop();
+        m_stripAnim->deleteLater();
+        m_stripAnim = nullptr;
+    }
+    m_enterMotion = false;
+    m_enterProgress = 1.0;
+    m_entryWindows.clear();
+    m_entryStrip = QPixmap();
     if (m_fadeAnim) {
         auto *a = m_fadeAnim;
         m_fadeAnim = nullptr;
@@ -537,6 +673,8 @@ void OverviewWindow::cancelAnimations()
     }
     if (graphicsEffect())
         setGraphicsEffect(nullptr);
+    if (m_root && m_root->graphicsEffect())
+        m_root->setGraphicsEffect(nullptr);
 
     for (SpaceCardWidget *card : std::as_const(m_cards)) {
         if (card && card->graphicsEffect())
@@ -551,8 +689,6 @@ void OverviewWindow::rebuildCards()
     if (!m)
         return;
 
-    m_header->setText(tr("Spaces — %1").arg(m->deviceName));
-
     while (QLayoutItem *item = m_cardRow->takeAt(0)) {
         // Keep the shared + button alive across rebuilds.
         if (item->widget() && item->widget() != m_addSpaceBtn)
@@ -565,8 +701,10 @@ void OverviewWindow::rebuildCards()
     m_selected = current;
 
     for (int i = 0; i < m->spaces.size(); ++i) {
-        auto *card = new SpaceCardWidget(m_root);
+        auto *card = new SpaceCardWidget(m_spaceStripHost);
         card->setCompact(true); // top strip
+        card->setPreviewProgress(m_stripProgress);
+        card->installEventFilter(this);
         card->setSpace(i, m->spaces[i].name, i == current);
         card->setMonitorAspect(m->physRect.right - m->physRect.left,
                                m->physRect.bottom - m->physRect.top);
@@ -596,9 +734,12 @@ void OverviewWindow::rebuildCards()
             closeOverview(true);
         });
         connect(card, &SpaceCardWidget::hovered, this, [this](int idx) {
-            if (m_open) {
+            // Do not let the pointer's old desktop position choose a different
+            // space while the staged content is still appearing underneath it.
+            if (m_open && m_contentReady && !m_animating) {
                 cancelSoftPreviewHold();
-                previewSpace(idx);
+                if (m_spaceStripExpanded)
+                    previewSpace(idx);
             }
         });
         connect(card, &SpaceCardWidget::hoverLeft, this, [this]() {
@@ -652,6 +793,7 @@ void OverviewWindow::rebuildCards()
     m_cardRow->addStretch(1);
     // Trailing + after stretch so it sits at the far right of the strip.
     m_cardRow->addWidget(m_addSpaceBtn, 0, Qt::AlignVCenter);
+    updateSpaceStripHeight();
     setSelected(m_cards.isEmpty() ? -1 : current);
 
     // Cards may still have zero preview size before layout — re-apply once shown.
@@ -667,11 +809,72 @@ void OverviewWindow::rebuildCards()
     });
 }
 
+void OverviewWindow::updateSpaceStripHeight()
+{
+    int height = m_addSpaceBtn->height();
+    for (auto *card : std::as_const(m_cards))
+        height = std::max(height, card->height());
+    m_spaceStripHost->setFixedHeight(height + m_cardRow->contentsMargins().top()
+                                     + m_cardRow->contentsMargins().bottom());
+}
+
+bool OverviewWindow::isSpaceStripWidget(QObject *object) const
+{
+    while (object) {
+        if (object == m_spaceStripHost)
+            return true;
+        object = object->parent();
+    }
+    return false;
+}
+
+void OverviewWindow::setSpaceStripExpanded(bool expanded)
+{
+    if (expanded && (m_animating || !m_contentReady || m_closePending))
+        return;
+    if (m_spaceStripExpanded == expanded)
+        return;
+    m_spaceStripExpanded = expanded;
+    if (m_stripAnim) {
+        m_stripAnim->stop();
+        m_stripAnim->deleteLater();
+    }
+    auto *animation = new QVariantAnimation(this);
+    animation->setObjectName(QStringLiteral("SpaceStripAnimation"));
+    m_stripAnim = animation;
+    animation->setDuration(expanded ? 220 : 140);
+    animation->setStartValue(m_stripProgress);
+    animation->setEndValue(expanded ? 1.0 : 0.0);
+    animation->setEasingCurve(QEasingCurve::OutCubic);
+    connect(animation, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+        m_stripProgress = value.toReal();
+        for (auto *card : std::as_const(m_cards))
+            card->setPreviewProgress(m_stripProgress);
+        const int size = qRound(36 + 36 * m_stripProgress);
+        m_addSpaceBtn->setFixedSize(size, size);
+        updateSpaceStripHeight();
+    });
+    connect(animation, &QVariantAnimation::finished, this, [this, animation]() {
+        if (m_stripAnim == animation)
+            m_stripAnim = nullptr;
+        if (m_open && !m_closePending)
+            rebuildWindowPreviews();
+    });
+    animation->start(QAbstractAnimation::DeleteWhenStopped);
+}
+
 void OverviewWindow::rebuildWindowPreviews()
 {
     auto *m = m_manager ? m_manager->monitorOf(m_hmon) : nullptr;
     if (!m || !m_windowStack)
         return;
+
+    // QDrag::exec processes nested events. Deleting its source row here also
+    // deletes the QDrag while it is still executing (refresh/drop re-entry).
+    if (m_windowDragActive) {
+        m_windowRebuildPending = true;
+        return;
+    }
 
     // Clear previous rows and tiles.
     while (QLayoutItem *item = m_windowStack->takeAt(0)) {
@@ -696,7 +899,9 @@ void OverviewWindow::rebuildWindowPreviews()
     QVector<Item> items;
     if (idx >= 0 && idx < m->spaces.size()) {
         for (HWND hwnd : m->spaces[idx].windows) {
-            if (!::IsWindow(hwnd) || ::IsIconic(hwnd))
+            // Never show a tile for a window that is not on the desktop (the
+            // app hid its transient window) — it leaves the strip at once.
+            if (!::IsWindow(hwnd) || ::IsIconic(hwnd) || !::IsWindowVisible(hwnd))
                 continue;
             // GetWindowRect is physical; convert with THIS window's monitor DPI
             // so scale≤1 means "not larger than the on-screen window".
@@ -744,7 +949,7 @@ void OverviewWindow::rebuildWindowPreviews()
     const int gap = 14;
     // Tile chrome beyond the image box (must match WindowPreviewWidget::setImageBoxSize).
     constexpr int kChromeW = 20;
-    constexpr int kChromeH = 40;
+    constexpr int kChromeH = 42;
 
     // Larger tiles first → less waste on the last row (排满).
     std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
@@ -824,7 +1029,7 @@ void OverviewWindow::rebuildWindowPreviews()
             return;
         auto *holder = new QWidget(m_windowHost);
         holder->setLayout(r);
-        m_windowStack->addWidget(holder, 0, Qt::AlignLeft);
+        m_windowStack->addWidget(holder, 0, Qt::AlignHCenter);
     };
 
     for (const Item &it : items) {
@@ -843,12 +1048,31 @@ void OverviewWindow::rebuildWindowPreviews()
         }
 
         auto *tile = new WindowPreviewWidget(m_windowHost);
+        tile->setMouseTracking(true);
+        tile->installEventFilter(this);
         tile->setImageBoxSize(QSize(bw, bh));
         // Full-resolution cached shot — tile scales once to physical pixels (DPR).
-        QImage shot = thumbs::windowShot(it.hwnd);
+        QImage shot = thumbs::cachedWindowShot(it.hwnd);
         tile->setWindow(it.hwnd, windowTitle(it.hwnd), shot);
+        connect(tile, &WindowPreviewWidget::dragStarted, this, [this](quint64) {
+            m_windowDragActive = true;
+            cancelSoftPreviewHold();
+        });
+        connect(tile, &WindowPreviewWidget::dragFinished, this, [this]() {
+            m_windowDragActive = false;
+            if (!m_windowRebuildPending)
+                return;
+            m_windowRebuildPending = false;
+            // Rebuild only after startDrag/mouseMoveEvent have returned.
+            QTimer::singleShot(0, this, [this]() {
+                if (m_open && !m_closePending)
+                    rebuildWindowPreviews();
+            });
+        });
         connect(tile, &WindowPreviewWidget::activated, this,
                 [this](quint64 h) { activateWindowPreview(reinterpret_cast<HWND>(h)); });
+        connect(tile, &WindowPreviewWidget::closeRequested, this,
+                [this](quint64 h) { closeWindowPreview(reinterpret_cast<HWND>(h)); });
         row->addWidget(tile, 0, Qt::AlignTop);
         m_windowPreviews.push_back(tile);
         x += cellW;
@@ -924,18 +1148,22 @@ void OverviewWindow::keyPressEvent(QKeyEvent *event)
         event->accept();
         return;
     case Qt::Key_Left:
+        setSpaceStripExpanded(true);
         previewSpace((m_selected - 1 + n) % n);
         event->accept();
         return;
     case Qt::Key_Right:
+        setSpaceStripExpanded(true);
         previewSpace((m_selected + 1) % n);
         event->accept();
         return;
     case Qt::Key_Home:
+        setSpaceStripExpanded(true);
         previewSpace(0);
         event->accept();
         return;
     case Qt::Key_End:
+        setSpaceStripExpanded(true);
         previewSpace(n - 1);
         event->accept();
         return;
@@ -1065,6 +1293,8 @@ bool OverviewWindow::eventFilter(QObject *watched, QEvent *event)
 
     switch (event->type()) {
     case QEvent::Enter:
+        if (isSpaceStripWidget(watched))
+            setSpaceStripExpanded(true);
         if (isKeepZoneWidget(watched))
             cancelSoftPreviewHold();
         break;
@@ -1073,11 +1303,33 @@ bool OverviewWindow::eventFilter(QObject *watched, QEvent *event)
             armSoftPreviewHold();
         break;
     case QEvent::MouseMove: {
-        if (watched != this)
-            break;
         const auto *me = static_cast<QMouseEvent *>(event);
-        if (isOuterMarginPos(me->position().toPoint()))
+        const QPoint pos = mapFromGlobal(me->globalPosition().toPoint());
+        const int stripBottom =
+            m_spaceStripHost->mapTo(this, QPoint(0, m_spaceStripHost->height())).y();
+        if (pos.y() <= stripBottom)
+            setSpaceStripExpanded(true);
+        if (watched == this && isOuterMarginPos(pos))
             armSoftPreviewHold();
+        break;
+    }
+    case QEvent::DragEnter:
+    case QEvent::DragMove: {
+        const auto *drag = static_cast<QDragMoveEvent *>(event);
+        if (!drag->mimeData()->hasFormat(WindowPreviewWidget::kMimeType))
+            break;
+        // Also accept drags over the strip's gaps and the top screen margin;
+        // cards and + remain the only actual drop targets.
+        if (isSpaceStripWidget(watched) ||
+            (watched == this &&
+             drag->position().y() <=
+                 m_spaceStripHost->mapTo(this, QPoint(0, m_spaceStripHost->height())).y())) {
+            setSpaceStripExpanded(true);
+            if (watched == this || watched == m_spaceStripHost) {
+                static_cast<QDragMoveEvent *>(event)->acceptProposedAction();
+                return true;
+            }
+        }
         break;
     }
     default:
@@ -1093,34 +1345,103 @@ void OverviewWindow::leaveEvent(QEvent *event)
     QWidget::leaveEvent(event);
 }
 
+QRectF OverviewWindow::entryWindowRect(int index) const
+{
+    if (index < 0 || index >= m_entryWindows.size())
+        return {};
+    const auto &window = m_entryWindows[index];
+    return QRectF(window.from.topLeft() +
+                      (window.to.topLeft() - window.from.topLeft()) * m_enterProgress,
+                  window.from.size() + (window.to.size() - window.from.size()) * m_enterProgress);
+}
+
+QRectF OverviewWindow::entryStripRect() const
+{
+    return m_entryStripTarget.translated(0, -(1.0 - m_enterProgress) *
+                                                (m_entryStripTarget.bottom() + 1));
+}
+
+void OverviewWindow::preparePanelEnterAnimation()
+{
+    // Layout owns the final widgets. Animate immutable images instead so a
+    // deferred preview refresh cannot delete a running animation's target.
+    // Flush nested shelf and scroll layouts before freezing destinations.
+    // Activating only the shelf leaves its centered parent at its old origin.
+    for (int i = 0; i < m_windowStack->count(); ++i) {
+        if (auto *row = m_windowStack->itemAt(i)->widget())
+            row->show();
+    }
+    m_root->ensurePolished();
+    if (layout())
+        layout()->activate();
+    for (QWidget *child : m_root->findChildren<QWidget *>()) {
+        if (child->layout())
+            child->layout()->activate();
+    }
+    if (m_root->layout())
+        m_root->layout()->activate();
+    // grab() includes DrawWindowBackground: a transparent child gets an opaque
+    // palette rectangle when captured as a root. Keep gaps/corners transparent
+    // as the strip slides over the desktop, including on mixed-DPI monitors.
+    const qreal stripDpr = m_spaceStripHost->devicePixelRatioF();
+    m_entryStrip = QPixmap(m_spaceStripHost->size() * stripDpr);
+    m_entryStrip.setDevicePixelRatio(stripDpr);
+    m_entryStrip.fill(Qt::transparent);
+    m_spaceStripHost->render(&m_entryStrip, QPoint(), QRegion(), QWidget::DrawChildren);
+    m_entryStripTarget = QRectF(m_spaceStripHost->mapTo(this, QPoint()), m_spaceStripHost->size());
+    m_entryWindows.clear();
+    const auto *monitor = m_manager->monitorOf(m_hmon);
+    const qreal sx = qreal(width()) / m_backdropSource.width();
+    const qreal sy = qreal(height()) / m_backdropSource.height();
+    const QPointF physicalOrigin(monitor->physRect.left + m_backdropSource.x(),
+                                 monitor->physRect.top + m_backdropSource.y());
+    for (auto *tile : std::as_const(m_windowPreviews)) {
+        RECT frame{};
+        if (::IsIconic(tile->windowHandle()) || tile->previewImage().isNull())
+            continue;
+        if (FAILED(::DwmGetWindowAttribute(tile->windowHandle(), DWMWA_EXTENDED_FRAME_BOUNDS,
+                                           &frame, sizeof(frame))) &&
+            !::GetWindowRect(tile->windowHandle(), &frame))
+            continue;
+        const QRect image = tile->imageRect();
+        const QRectF target(tile->mapTo(this, image.topLeft()), image.size());
+        const QRectF source((frame.left - physicalOrigin.x()) * sx,
+                            (frame.top - physicalOrigin.y()) * sy, (frame.right - frame.left) * sx,
+                            (frame.bottom - frame.top) * sy);
+        const auto &order = monitor->spaces[m_selected].zOrder;
+        const int rank = order.indexOf(tile->windowHandle());
+        m_entryWindows.push_back(
+            {tile->previewImage(), rank < 0 ? int(order.size()) : rank, source, target});
+    }
+    std::stable_sort(m_entryWindows.begin(), m_entryWindows.end(),
+                     [](const EntryWindow &a, const EntryWindow &b) { return a.z > b.z; });
+    m_enterMotion = true;
+    m_animating = true;
+}
+
 void OverviewWindow::playEnterAnimation()
 {
-    m_animating = true;
-
-    auto *eff = new QGraphicsOpacityEffect(this);
-    eff->setOpacity(1.0);
-    setGraphicsEffect(eff);
-
-    auto *anim = new QPropertyAnimation(eff, "opacity", this);
+    auto *anim = new QPropertyAnimation(this, "enterProgress", this);
     m_fadeAnim = anim;
-    anim->setDuration(160);
+    anim->setDuration(300);
     anim->setStartValue(0.0);
     anim->setEndValue(1.0);
     anim->setEasingCurve(QEasingCurve::OutCubic);
     connect(anim, &QPropertyAnimation::finished, this, [this]() {
-        if (m_fadeAnim == sender()) {
-            m_fadeAnim = nullptr;
-            if (graphicsEffect())
-                setGraphicsEffect(nullptr);
-        }
-        if (!m_closePending)
-            m_animating = false;
+        m_fadeAnim = nullptr;
+        m_enterMotion = false;
+        m_entryWindows.clear();
+        m_entryStrip = QPixmap();
+        m_root->setGraphicsEffect(nullptr);
+        m_animating = false;
+        const QPoint cursor = mapFromGlobal(QCursor::pos());
+        const int stripBottom =
+            m_spaceStripHost->mapTo(this, QPoint(0, m_spaceStripHost->height())).y();
+        if (m_open && !m_closePending && rect().contains(cursor) && cursor.y() <= stripBottom)
+            setSpaceStripExpanded(true);
+        update();
     });
     anim->start(QAbstractAnimation::DeleteWhenStopped);
-
-    // Card stagger slide removed: it snapshotted card->pos() before the strip
-    // layout settled, so every card animated to the same stale point and the
-    // row collapsed into a stack. Cards now just appear where layout put them.
 }
 
 void OverviewWindow::playExitAnimation()
@@ -1134,6 +1455,32 @@ void OverviewWindow::playExitAnimation()
     m_exitStarted = true;
     cancelAnimations();
     setWindowOpacity(1.0);
+    if (m_exitWindowMotion && m_manager && m_manager->monitorOf(m_hmon)) {
+        const int current = m_manager->currentSpaceIndex(m_hmon);
+        if (m_selected != current) {
+            m_selected = current;
+            rebuildWindowPreviews();
+        }
+        preparePanelEnterAnimation();
+        auto *effect = new QGraphicsOpacityEffect(m_root);
+        effect->setOpacity(0.0);
+        m_root->setGraphicsEffect(effect);
+        setEnterProgress(1.0);
+        auto *anim = new QPropertyAnimation(this, "enterProgress", this);
+        m_fadeAnim = anim;
+        anim->setDuration(300);
+        anim->setStartValue(1.0);
+        anim->setEndValue(0.0);
+        anim->setEasingCurve(QEasingCurve::InCubic);
+        connect(anim, &QPropertyAnimation::finished, this, [this]() {
+            m_fadeAnim = nullptr;
+            m_exitWindowMotion = false;
+            finishClose();
+        });
+        anim->start(QAbstractAnimation::DeleteWhenStopped);
+        return;
+    }
+    setSpaceStripExpanded(false);
 
     auto *anim = new QPropertyAnimation(this, "windowOpacity", this);
     m_fadeAnim = anim;

@@ -1,4 +1,5 @@
 #include <QtTest>
+#include "SettingsIsolation.h"
 
 #include "core/settings/AppSettings.h"
 #include "hotkeys/HotkeyManager.h"
@@ -6,6 +7,8 @@
 class TestHotkeys : public QObject {
     Q_OBJECT
   private slots:
+    void initTestCase() { QVERIFY(m_settings.isValid()); }
+
     void constructsAndDestructsCleanly()
     {
         // Must not crash without / with app instance (QTEST_MAIN provides one).
@@ -84,6 +87,28 @@ class TestHotkeys : public QObject {
                  HotkeyManager::WinUpDecision::Pass);
     }
 
+    // Takeover gate for MOD_WIN chords (Win+Tab): at the trigger key's own
+    // event the hook samples the PHYSICAL Win state — held → take over,
+    // released → hand the key back. Stale bookkeeping must never fake a
+    // hold: the old per-press counter / deferred override let a bare Tab
+    // match Win+Tab and open the preview with Win not pressed (regression).
+    void winHeldGateForWinTabChord()
+    {
+        QVERIFY(HotkeyManager::winModifierDown(/*l*/ true, /*r*/ false, /*async*/ false));
+        QVERIFY(HotkeyManager::winModifierDown(/*l*/ false, /*r*/ true, /*async*/ false));
+        QVERIFY(HotkeyManager::winModifierDown(/*l*/ false, /*r*/ false, /*async*/ true));
+        QVERIFY(!HotkeyManager::winModifierDown(/*l*/ false, /*r*/ false, /*async*/ false));
+
+        // End-to-end decision the hook makes for a Tab event: the Win+Tab
+        // binding only matches (i.e. only then is Tab swallowed/taken over).
+        QVERIFY(!HotkeyManager::modifiersMatch(
+            MOD_WIN, false, false, false,
+            /*win=*/HotkeyManager::winModifierDown(false, false, false)));
+        QVERIFY(HotkeyManager::modifiersMatch(
+            MOD_WIN, false, false, false,
+            /*win=*/HotkeyManager::winModifierDown(true, false, false)));
+    }
+
     // Auto-repeat keyDOWNs while a binding key is held must not re-emit the
     // action — one long Ctrl+Alt+Space press would otherwise toggle the
     // overview twice (open → immediate close flash).
@@ -97,39 +122,6 @@ class TestHotkeys : public QObject {
         HotkeyManager::keyUpSeen(vk);
         QVERIFY(HotkeyManager::keyDownEmits(vk)); // released → next press emits
         HotkeyManager::keyUpSeen(vk);
-    }
-
-    // Regression: in the System preset a lone Tab used to open the overview
-    // (it matched Win+Tab). The Win modifier seen by binding match may come
-    // ONLY from a live defer or the system's async state — a hook-local
-    // counter that drifts (auto-repeat Win downs / a missed up) must not be
-    // able to fake "Win is held".
-    void winModifierComesOnlyFromDeferOrAsync()
-    {
-        QVERIFY(!HotkeyManager::winModifierActive(false, false));
-        QVERIFY(HotkeyManager::winModifierActive(true, false)); // deferred down
-        QVERIFY(HotkeyManager::winModifierActive(false, true)); // system state
-        QVERIFY(HotkeyManager::winModifierActive(true, true));
-    }
-
-    // Win edge tracking must be idempotent: auto-repeat downs and an LWIN
-    // down followed by an RWIN down must not create a second chord edge
-    // (re-entering defer mid-chord clobbers forwarded/ate state).
-    void winDownEdgeIsRepeatSafe()
-    {
-        HotkeyManager::trackWinUp(VK_LWIN);
-        QVERIFY(HotkeyManager::trackWinDown(VK_LWIN));  // first down → edge
-        QVERIFY(!HotkeyManager::trackWinDown(VK_LWIN)); // auto-repeat → no edge
-        QVERIFY(!HotkeyManager::trackWinDown(VK_LWIN));
-        QVERIFY(!HotkeyManager::trackWinDown(VK_RWIN)); // other Win while held
-        HotkeyManager::trackWinUp(VK_RWIN);             // any up ends the edge
-        QVERIFY(HotkeyManager::trackWinDown(VK_LWIN));  // next press is fresh
-        HotkeyManager::trackWinUp(VK_LWIN);
-        // Stray up (no preceding down) leaves no residue either.
-        QVERIFY(HotkeyManager::trackWinDown(VK_RWIN));
-        HotkeyManager::trackWinUp(VK_RWIN);
-        QVERIFY(HotkeyManager::trackWinDown(VK_LWIN));
-        HotkeyManager::trackWinUp(VK_LWIN);
     }
 
     // Alt+Tab detection in the LL hook: main treats the next foreground
@@ -183,9 +175,19 @@ class TestHotkeys : public QObject {
         s.setHotkeyPreset(QStringLiteral("default"));
         HotkeyManager hm2;
         QVERIFY(hm2.registerDefaults());
-        QVERIFY(!hm2.usesWinBindings());
+        QVERIFY(hm2.usesWinBindings());
+        for (int action : {HotkeyManager::SwitchPrevSpace, HotkeyManager::SwitchNextSpace}) {
+            int count = 0;
+            for (const auto &b : hm2.bindings())
+                if (b.action == action && b.modifiers == (MOD_CONTROL | MOD_WIN))
+                    ++count;
+            QCOMPARE(count, 1);
+        }
         hm2.unregisterAll();
     }
+
+  private:
+    SettingsIsolation m_settings;
 };
 
 QTEST_MAIN(TestHotkeys)

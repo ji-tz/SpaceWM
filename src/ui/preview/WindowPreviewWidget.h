@@ -7,9 +7,11 @@
 #include <Windows.h>
 
 class QLabel;
+class QPushButton;
 
 // Draggable preview of one top-level window.
 // Tile size follows the real window aspect ratio (not a fixed thumbnail box).
+// Layout: header (title left + close button right) ABOVE the image.
 class WindowPreviewWidget : public QFrame {
     Q_OBJECT
   public:
@@ -21,6 +23,8 @@ class WindowPreviewWidget : public QFrame {
     // imageBox = pixel size of the picture area (real aspect preserved by caller).
     void setImageBoxSize(const QSize &imageBox);
     QSize imageBoxSize() const;
+    const QImage &previewImage() const { return m_image; }
+    QRect imageRect() const;
 
     HWND windowHandle() const { return m_hwnd; }
     QString windowTitle() const { return m_title; }
@@ -33,8 +37,11 @@ class WindowPreviewWidget : public QFrame {
 
   signals:
     void dragStarted(quint64 hwnd);
+    void dragFinished();
     // Click without drag — enter this window's space and focus it.
     void activated(quint64 hwnd);
+    // Header × button — close this window (graceful WM_CLOSE, done by owner).
+    void closeRequested(quint64 hwnd);
 
   protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -54,4 +61,5 @@ class WindowPreviewWidget : public QFrame {
     bool m_dragging = false;
     QLabel *m_label = nullptr;
     QLabel *m_imageLabel = nullptr;
+    QPushButton *m_closeBtn = nullptr;
 };

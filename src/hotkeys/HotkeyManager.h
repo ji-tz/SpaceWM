@@ -59,6 +59,12 @@ class HotkeyManager : public QObject, public QAbstractNativeEventFilter {
     // covers the focused case / tests).
     void setConsumeEscape(bool on);
     bool consumeEscape() const;
+    // Mouse pre-activation bridge. Called on the GUI thread; stale timed-out
+    // messages are ignored so a busy desktop never gets a delayed cover.
+    void setTaskbarGuardEnabled(bool enabled);
+    void notifyTaskbarPress(ULONGLONG deadline);
+    HWND taskbarBridgeWindow() const { return m_taskbarBridge; }
+    static constexpr UINT TaskbarPressMessage = WM_APP + 0x351;
 
     // Portable sequence helpers (pure — unit-tested).
     static QString defaultSequence(int action);
@@ -81,22 +87,20 @@ class HotkeyManager : public QObject, public QAbstractNativeEventFilter {
     // plain Win tap still injects down+up so Start keeps working.
     static WinUpDecision winKeyUpDecision(bool deferredNotForwarded, bool chordKeyAte,
                                           bool foreignModifierHeld);
+    // Win modifier state for chord matching (unit-tested): held when the
+    // hook's per-key physical state OR the OS async bit says so. Per-key
+    // state is idempotent — only a real up clears it, so a duplicate/missed
+    // event cannot stack a phantom hold (the old per-press counter leaked
+    // and made every later bare Tab match Win+Tab and open the preview).
+    // Stale deferred state alone must never count: a MOD_WIN chord key
+    // (Tab for Win+Tab) is taken over ONLY while Win is really held.
+    static bool winModifierDown(bool lPhysDown, bool rPhysDown, bool asyncDown);
     // LL-hook auto-repeat guard (unit-tested): Windows repeats keyDOWN while
     // a key is held and MOD_NOREPEAT does not apply to hooks — without this
     // one long Ctrl+Alt+Space press toggles the overview twice (open → close).
     // keyDownEmits: true only for the FIRST down of a press; keyUpSeen clears.
     static bool keyDownEmits(UINT vk);
     static void keyUpSeen(UINT vk);
-    // Win-held edge tracking (unit-tested): trackWinDown is true only when no
-    // Win key was down before — auto-repeat repeats must not restart the defer
-    // chord; trackWinUp ends the edge. Auto-repeat-safe by construction (set
-    // is idempotent), unlike a per-down counter that could drift and fake a
-    // held Win modifier (lone Tab matching Win+Tab).
-    static bool trackWinDown(UINT vk);
-    static void trackWinUp(UINT vk);
-    // Win modifier as seen by binding match (unit-tested): only a live defer
-    // or the system's own async key state — both self-correcting.
-    static bool winModifierActive(bool deferred, bool asyncWinDown);
     // Alt+Tab / Alt+Ctrl+Tab — the documented window-switcher chord. The hook
     // observes it directly (unit-tested) so main can treat the next
     // foreground change as a user switch instead of a system side-effect.
@@ -107,10 +111,14 @@ class HotkeyManager : public QObject, public QAbstractNativeEventFilter {
 
   signals:
     void actionTriggered(int action);
+    // Physical Win transitions, coalesced across the left and right keys.
+    void winHoldChanged(bool held);
+    void tabPressed();
     // User pressed Alt+Tab (window switcher) — queued like actionTriggered.
     void windowSwitchChord();
     // Esc pressed while consumeEscape() is set (overview open) — queued.
     void escapeRequested();
+    void taskbarPressed();
 
   private:
     struct BindingInternal {
@@ -126,4 +134,5 @@ class HotkeyManager : public QObject, public QAbstractNativeEventFilter {
     QVector<BindingInternal> m_registered; // RegisterHotKey fallback only
     QVector<int> m_registeredIds;
     QThread *m_hookThread = nullptr; // owns the LL hook + its message pump
+    HWND m_taskbarBridge = nullptr;
 };

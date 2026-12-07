@@ -1,5 +1,6 @@
 #include "SpaceManager.h"
 
+#include "core/log/Log.h"
 #include "core/window/CloakController.h"
 #include "core/capture/ThumbnailCapture.h"
 #include "core/window/WindowTracker.h"
@@ -7,8 +8,10 @@
 #include <QCoreApplication>
 #include <QColor>
 #include <QCursor>
+#include <QElapsedTimer>
 #include <QPainter>
 #include <QPoint>
+#include <QScopedValueRollback>
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +20,15 @@ namespace {
 QString defaultSpaceName(int index)
 {
     return QCoreApplication::translate("SpaceManager", "Space %1").arg(index + 1);
+}
+
+// Composites represent what is on the desktop. Windows the owning app hid
+// are NOT on the desktop — exclude them (the ShowWindow-fallback cloak keeps
+// IsWindowVisible false for OUR hides, so those stay drawn via isHiddenByUs).
+bool windowIsOnDesktop(HWND hwnd)
+{
+    return ::IsWindow(hwnd) && !::IsIconic(hwnd) &&
+           (::IsWindowVisible(hwnd) || cloak::isHiddenByUs(hwnd));
 }
 } // namespace
 
@@ -28,7 +40,11 @@ SpaceManager::SpaceManager(QObject *parent)
 
 void SpaceManager::refreshMonitors()
 {
-    const auto list = monitors::enumerate();
+    applyMonitorEntries(monitors::enumerate());
+}
+
+void SpaceManager::applyMonitorEntries(const QVector<MonitorEntry> &list)
+{
     QHash<quintptr, MonitorSpaces> next;
 
     for (const auto &m : list) {
@@ -52,12 +68,25 @@ void SpaceManager::refreshMonitors()
     }
 
     m_monitors = std::move(next);
+
+    // A vanished handle takes its space lists down with it. Windows owned by
+    // it would otherwise appear in NO overview panel until they happen to be
+    // moved or clicked — and stay stuck cloaked if they were off-space.
+    // Only PREVIOUSLY-OWNED windows are re-homed here: their shots are cached,
+    // so no capture storm. Never-tracked windows re-enter through the normal
+    // LOCCHANGE → trackWindow path on their next move.
+    QVector<HWND> orphans;
     for (auto it = m_owner.begin(); it != m_owner.end();) {
-        if (!m_monitors.contains(it.value().hmon))
-            it = m_owner.erase(it);
-        else
+        if (m_monitors.contains(it.value().hmon)) {
             ++it;
+            continue;
+        }
+        if (::IsWindow(it.key()))
+            orphans.push_back(it.key());
+        it = m_owner.erase(it);
     }
+    for (HWND hwnd : orphans)
+        rehomeWindow(hwnd);
 
     for (auto it = m_monitors.begin(); it != m_monitors.end(); ++it)
         applyVisibility(it.value().hmon);
@@ -65,6 +94,22 @@ void SpaceManager::refreshMonitors()
     seedScreenshots();
 
     emit monitorLayoutChanged();
+}
+
+void SpaceManager::rehomeWindow(HWND hwnd)
+{
+    if (!hwnd || !::IsWindow(hwnd) || m_owner.contains(hwnd))
+        return;
+    HMONITOR target = monitors::fromWindow(hwnd);
+    MonitorSpaces *m = monitorOf(target);
+    if (!m)
+        m = primaryMonitor();
+    if (!m)
+        return;
+    // Current space is the only sensible landing: the old space list is gone,
+    // and current means cloakWindow(false) — a stuck-cloaked survivor shows
+    // again instead of staying hidden until process exit.
+    assignWindow(hwnd, m->hmon, m->currentIndex);
 }
 
 QVector<MonitorSpaces *> SpaceManager::monitors()
@@ -172,16 +217,25 @@ void SpaceManager::buildAllSpacePreviews()
 
 void SpaceManager::refreshVisibleShots()
 {
-    // Open step 1 — masks are NOT up yet: PrintWindow-black windows can still
-    // fall back to an honest screen sample of what the user sees right now.
+    // Open, behind the masks: screen sampling is already off (setOverviewOpen
+    // ran first), so this is a PrintWindow-only refresh — a failed capture
+    // keeps the old shot instead of wiping the cache to nothing.
     for (auto it = m_monitors.begin(); it != m_monitors.end(); ++it) {
         const MonitorSpaces &m = it.value();
         for (const Space &sp : m.spaces) {
             for (HWND hwnd : sp.windows) {
                 if (!::IsWindow(hwnd) || ::IsIconic(hwnd) || !thumbs::canSampleScreen(hwnd))
                     continue;
-                thumbs::invalidateWindow(hwnd);
-                thumbs::windowShot(hwnd); // recapture with screen fallback allowed
+                QElapsedTimer captureTimer;
+                captureTimer.start();
+                const bool refreshed = thumbs::refreshWindow(hwnd);
+                wchar_t className[128]{};
+                ::GetClassNameW(hwnd, className, 128);
+                spacelog::info(QStringLiteral("overview capture hwnd=0x%1 class=%2 ms=%3 ok=%4")
+                                   .arg(quintptr(hwnd), 0, 16)
+                                   .arg(QString::fromWCharArray(className))
+                                   .arg(captureTimer.elapsed())
+                                   .arg(refreshed ? 1 : 0));
             }
         }
     }
@@ -201,8 +255,8 @@ void SpaceManager::warmWindowShots()
         }
     }
 
-    // Fill MISSING shots only. Visible windows were refreshed pre-mask by
-    // refreshVisibleShots(); off-space windows keep their switch-time shots
+    // Fill MISSING shots only. Visible windows were refreshed behind the mask
+    // by refreshVisibleShots(); off-space windows keep their switch-time shots
     // (a blind clear+recapture here would trade known-good pixels for
     // PrintWindow-only frames that come back black for GPU windows).
     for (auto it = m_monitors.begin(); it != m_monitors.end(); ++it) {
@@ -216,33 +270,79 @@ void SpaceManager::warmWindowShots()
     }
 }
 
-bool SpaceManager::switchSpace(HMONITOR hmon, int index, bool animateHint)
+void SpaceManager::prepareOverviewSpace(HMONITOR hmon, int index, bool refresh)
+{
+    auto *m = monitorOf(hmon);
+    if (!m_overviewOpen || !m || index < 0 || index >= m->spaces.size())
+        return;
+    // Snapshot membership: native capture can dispatch foreign-window messages.
+    const auto windows = m->spaces[index].windows;
+    for (HWND hwnd : windows) {
+        if (!::IsWindow(hwnd) || ::IsIconic(hwnd) || ownerMonitorOf(hwnd) != hmon ||
+            spaceOfWindow(hwnd) != index)
+            continue;
+        if (refresh)
+            thumbs::refreshWindow(hwnd);
+        else
+            thumbs::windowShot(hwnd);
+    }
+    rebuildSpaceScreenshot(hmon, index, QSize(640, 360), true);
+}
+
+bool SpaceManager::switchSpace(HMONITOR hmon, int index, bool animateHint, int directionHint)
 {
     auto *m = monitorOf(hmon);
     if (!m || index < 0 || index >= m->spaces.size())
         return false;
     if (index == m->currentIndex) {
-        // Same space (e.g. clicking the current card right after open):
-        // still re-apply cloak — overview warm uncloaked every managed window
-        // and no other step may recloak (flash-on-close otherwise).
+        // Reconcile visibility when confirming the current space.
         applyVisibility(hmon);
         return false;
     }
 
     const int from = m->currentIndex;
-    if (!m_overviewOpen)
+    const bool animate = animateHint && m_animationEnabled && !m_overviewOpen;
+    if (animate) {
+        // Copy the original monitor once and cover immediately, before any
+        // per-window capture or space-composite work.
+        emit requestSwitchCover(reinterpret_cast<quint64>(hmon), from);
+        // The cover disables screen sampling; PrintWindow failures keep caches.
+        for (const Space &sp : m->spaces)
+            for (HWND hwnd : sp.windows)
+                if (::IsWindow(hwnd) && !::IsIconic(hwnd) && thumbs::canSampleScreen(hwnd))
+                    thumbs::refreshWindow(hwnd);
+        const QSize fullSize(m->physRect.right - m->physRect.left,
+                             m->physRect.bottom - m->physRect.top);
+        for (int i = 0; i < m->spaces.size(); ++i)
+            rebuildSpaceScreenshot(hmon, i, fullSize);
+        emit requestSwitchAnimation(reinterpret_cast<quint64>(hmon), from, index,
+                                    directionHint ? directionHint : (index > from ? 1 : -1));
+    } else if (!m_overviewOpen) {
         captureSpaceScreenshot(hmon, from);
+    }
 
+    // The synchronous animation listener paints its first frame BEFORE this
+    // visibility change. The destination is ready underneath the opaque strip.
     m->currentIndex = index;
     applyVisibility(hmon);
-
-    if (!m_overviewOpen)
+    if (!animate && !m_overviewOpen)
         captureSpaceScreenshot(hmon, index);
-
     emit spaceChanged(reinterpret_cast<quint64>(hmon), index);
-    if (animateHint && m_animationEnabled && !m_overviewOpen)
-        emit requestSwitchAnimation(reinterpret_cast<quint64>(hmon), from, index);
     return true;
+}
+
+bool SpaceManager::switchAdjacentSpace(HMONITOR hmon, int direction)
+{
+    auto *m = monitorOf(hmon);
+    if (!m || m->spaces.isEmpty() || (direction != -1 && direction != 1))
+        return false;
+    const int next = m->currentIndex + direction;
+    if (next < 0 || next >= m->spaces.size()) {
+        if (m_animationEnabled && !m_overviewOpen)
+            emit requestBoundaryAnimation(reinterpret_cast<quint64>(hmon), direction);
+        return false;
+    }
+    return switchSpace(hmon, next, true, direction);
 }
 
 bool SpaceManager::previewSpace(HMONITOR hmon, int index)
@@ -264,7 +364,8 @@ bool SpaceManager::previewSpace(HMONITOR hmon, int index)
     return true;
 }
 
-void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
+void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index, const QSize &maxSize,
+                                          bool cachedOnly)
 {
     auto *m = monitorOf(hmon);
     if (!m || index < 0 || index >= m->spaces.size())
@@ -276,16 +377,9 @@ void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
 
     Space &sp = m->spaces[index];
 
-    // Canvas matches monitor aspect, fitted into 640×360.
-    const double monAspect = double(monW) / double(monH);
-    int cw = 640;
-    int ch = int(std::lround(cw / monAspect));
-    if (ch > 360 || ch <= 0) {
-        ch = 360;
-        cw = int(std::lround(ch * monAspect));
-        if (cw <= 0)
-            cw = 640;
-    }
+    const QSize canvasSize = QSize(monW, monH).scaled(maxSize, Qt::KeepAspectRatio);
+    const int cw = qMax(1, canvasSize.width());
+    const int ch = qMax(1, canvasSize.height());
 
     // Background: wallpaper (or solid) filling the ENTIRE canvas — no letterbox gaps.
     QImage canvas = thumbs::wallpaperFilled(m->physRect, QSize(cw, ch));
@@ -298,6 +392,8 @@ void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
     const double sy = double(ch) / monH;
 
     // Z-order: EnumWindows is top → bottom; paint bottom first so top stays on top.
+    // EnumWindows DOES enumerate hidden top-level windows — gate on the
+    // desktop check in BOTH passes (app-hidden windows leave the composite).
     QVector<HWND> ordered;
     ordered.reserve(int(sp.windows.size()));
     struct Ctx {
@@ -307,13 +403,13 @@ void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
     ::EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
             auto *c = reinterpret_cast<Ctx *>(lp);
-            if (c->set->contains(hwnd))
+            if (c->set->contains(hwnd) && windowIsOnDesktop(hwnd))
                 c->out->push_back(hwnd);
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&ctx));
     for (HWND hwnd : sp.windows) {
-        if (!ordered.contains(hwnd))
+        if (!ordered.contains(hwnd) && windowIsOnDesktop(hwnd))
             ordered.push_back(hwnd);
     }
     sp.zOrder = ordered; // cache top → bottom
@@ -322,7 +418,7 @@ void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     for (int i = ordered.size() - 1; i >= 0; --i) {
         const HWND hwnd = ordered[i];
-        if (!::IsWindow(hwnd) || ::IsIconic(hwnd))
+        if (!windowIsOnDesktop(hwnd))
             continue;
         RECT wr{};
         if (!::GetWindowRect(hwnd, &wr))
@@ -334,7 +430,8 @@ void SpaceManager::rebuildSpaceScreenshot(HMONITOR hmon, int index)
         const int dw = qMax(1, int(std::lround(ww * sx)));
         const int dh = qMax(1, int(std::lround(wh * sy)));
         // Shared per-window cache — same image as the bottom strip tiles.
-        QImage shot = thumbs::windowShot(hwnd, QSize(dw, dh));
+        QImage shot = cachedOnly ? thumbs::cachedWindowShot(hwnd, QSize(dw, dh))
+                                 : thumbs::windowShot(hwnd, QSize(dw, dh));
         if (shot.isNull())
             continue;
         if (shot.width() != dw || shot.height() != dh)
@@ -613,7 +710,16 @@ bool SpaceManager::trackWindow(HWND hwnd)
     // Already ours: SHOW after CREATE / re-entry — content may be ready now.
     // Re-capture the shot and re-render the owner space (esp. secondary monitors).
     if (m_owner.contains(hwnd)) {
+        // App re-showed a window it had hidden: a stale ShowWindow restore
+        // record would snap it back to our old placement — drop it first.
+        if (::IsWindowVisible(hwnd) && cloak::isHiddenByUs(hwnd))
+            cloak::dropHiddenRecord(hwnd);
         refreshWindowAfterUpdate(hwnd);
+        // Re-sync cloak after the re-show (an off-space window must not stay
+        // visible on the desktop — the ShowWindow fallback cannot self-heal).
+        const Owner o = m_owner.value(hwnd);
+        if (auto *m = monitorOf(reinterpret_cast<HMONITOR>(o.hmon)))
+            cloakWindow(hwnd, o.space != m->currentIndex);
         return true;
     }
     if (::IsIconic(hwnd))
@@ -628,6 +734,152 @@ bool SpaceManager::trackWindow(HWND hwnd)
         return false;
 
     return assignWindow(hwnd, h, m->currentIndex);
+}
+
+bool SpaceManager::onWindowForeground(HWND hwnd)
+{
+    if (!hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd))
+        return false;
+    const HMONITOR mon = ownerMonitorOf(hwnd);
+    const int space = spaceOfWindow(hwnd);
+    auto *m = monitorOf(mon);
+    if (!m || space < 0 || space >= m->spaces.size())
+        return false;
+
+    if (m->currentIndex != space) {
+        spacelog::info(QStringLiteral("foreground follows owner hwnd=0x%1 mon=0x%2 from=%3 to=%4")
+                           .arg(quintptr(hwnd), 0, 16)
+                           .arg(quintptr(mon), 0, 16)
+                           .arg(m->currentIndex)
+                           .arg(space));
+    }
+    // The animation is input-transparent and never takes foreground focus.
+    QScopedValueRollback<bool> foregroundSwitch(m_foregroundSwitch, true);
+    switchSpace(mon, space, /*animateHint=*/true);
+    return true;
+}
+
+void SpaceManager::onWindowMoved(HWND hwnd)
+{
+    if (!hwnd || !::IsWindow(hwnd))
+        return;
+    const int owned = spaceOfWindow(hwnd);
+    if (owned < 0) {
+        // Not ours yet — normal discovery gates (visible / not cloaked / pid…).
+        trackWindow(hwnd);
+        return;
+    }
+    // OWNED windows re-home regardless of transient manageability: cloak
+    // state must never strand a window on the monitor it left.
+    HMONITOR target = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    ensureMonitor(target);
+    auto *m = monitorOf(target);
+    if (!m) {
+        spacelog::warn(QStringLiteral("windowMoved unknown monitor hwnd=0x%1 target=0x%2")
+                           .arg(quintptr(hwnd), 0, 16)
+                           .arg(quintptr(target), 0, 16));
+        return;
+    }
+    if (ownerMonitorOf(hwnd) != target) {
+        const HMONITOR from = ownerMonitorOf(hwnd);
+        const bool ok = assignWindow(hwnd, target, m->currentIndex);
+        spacelog::info(
+            QStringLiteral("windowMoved re-home hwnd=0x%1 from=0x%2 to=0x%3 space=%4 ok=%5")
+                .arg(quintptr(hwnd), 0, 16)
+                .arg(quintptr(from), 0, 16)
+                .arg(quintptr(target), 0, 16)
+                .arg(m->currentIndex)
+                .arg(ok ? 1 : 0));
+    } else {
+        // Same monitor: size/position changed — re-render that space preview.
+        refreshWindowAfterUpdate(hwnd);
+    }
+}
+
+void SpaceManager::onWindowHidden(HWND hwnd)
+{
+    if (!hwnd || !::IsWindow(hwnd) || !m_owner.contains(hwnd))
+        return;
+    if (::IsIconic(hwnd) || ::IsWindowVisible(hwnd))
+        return;
+    // WE hid it (ShowWindow fallback): still ours — the next visibility pass
+    // (space switch / overview warm) re-shows it. Safe to call periodically.
+    if (cloak::isHiddenByUs(hwnd))
+        return;
+    // App-hid transient window: leave management entirely. The preview must
+    // never keep a window that is no longer on the desktop; the SHOW path
+    // re-tracks it when the app shows it again.
+    untrackWindow(hwnd);
+}
+
+RECT SpaceManager::mapRectToMonitor(const RECT &win, const RECT &src, const RECT &dst)
+{
+    const double srcW = double(src.right) - double(src.left);
+    const double srcH = double(src.bottom) - double(src.top);
+    const double dstW = double(dst.right) - double(dst.left);
+    const double dstH = double(dst.bottom) - double(dst.top);
+    if (srcW <= 0.0 || srcH <= 0.0 || dstW <= 0.0 || dstH <= 0.0)
+        return win;
+
+    const double fx = (double(win.left) - double(src.left)) / srcW;
+    const double fy = (double(win.top) - double(src.top)) / srcH;
+    const double fw = double(win.right - win.left) / srcW;
+    const double fh = double(win.bottom - win.top) / srcH;
+
+    RECT out{};
+    out.left = dst.left + std::lround(fx * dstW);
+    out.top = dst.top + std::lround(fy * dstH);
+    out.right = out.left + std::lround(fw * dstW);
+    out.bottom = out.top + std::lround(fh * dstH);
+    return out;
+}
+
+bool SpaceManager::moveWindowToMonitor(HWND hwnd, HMONITOR target)
+{
+    if (!hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd) || !target)
+        return false;
+    const HMONITOR src = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    RECT sr{}, dr{}, wr{};
+    if (!src || !monitors::physRectOf(src, &sr) || !monitors::physRectOf(target, &dr))
+        return false;
+    if (!::GetWindowRect(hwnd, &wr))
+        return false;
+
+    const RECT mapped = mapRectToMonitor(wr, sr, dr);
+    if (mapped.left == wr.left && mapped.top == wr.top && mapped.right == wr.right &&
+        mapped.bottom == wr.bottom)
+        return true; // already proportionally placed (e.g. same monitor)
+
+    const auto apply = [&](const RECT &r) {
+        return ::SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    };
+    bool ok = apply(mapped);
+    // Mixed-DPI screens: the app answers WM_DPICHANGED (typically synchronously
+    // inside the move above) by restoring its own size around our top-left.
+    // Re-assert once — the window already sits on the target monitor, so no
+    // further DPI change fires and the plain resize is accepted.
+    RECT now{};
+    if (ok && ::GetWindowRect(hwnd, &now) &&
+        (now.left != mapped.left || now.top != mapped.top || now.right != mapped.right ||
+         now.bottom != mapped.bottom))
+        ok = apply(mapped);
+    spacelog::trace(
+        QStringLiteral(
+            "moveWindowToMonitor hwnd=0x%1 src=0x%2 dst=0x%3 (%4,%5 %6x%7)->(%8,%9 %10x%11) ok=%12")
+            .arg(quintptr(hwnd), 0, 16)
+            .arg(quintptr(src), 0, 16)
+            .arg(quintptr(target), 0, 16)
+            .arg(wr.left)
+            .arg(wr.top)
+            .arg(wr.right - wr.left)
+            .arg(wr.bottom - wr.top)
+            .arg(mapped.left)
+            .arg(mapped.top)
+            .arg(mapped.right - mapped.left)
+            .arg(mapped.bottom - mapped.top)
+            .arg(ok ? 1 : 0));
+    return ok;
 }
 
 void SpaceManager::untrackWindow(HWND hwnd)
